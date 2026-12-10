@@ -138,7 +138,10 @@
     if (!health || health.upstreamCheckedAt === 0) return checking()
     const at = health.upstreamCheckedAt
     // Freshness is assigned by the client; gateway check timestamps are diagnostic.
-    const fields = { at, httpStatus: health.upstreamStatus, elapsedMs: health.upstreamLatencyMs }
+    // `phase` lets the label distinguish "DSH is still starting" from "DSH stopped
+    // answering"; older gateways omit it and keep the single generic label.
+    const phase = typeof health.upstreamPhase === 'string' ? health.upstreamPhase : ''
+    const fields = { at, phase, httpStatus: health.upstreamStatus, elapsedMs: health.upstreamLatencyMs }
     if (health.upstreamOk === true || (health.upstreamOk == null && health.upstreamReachable === true &&
         (!health.upstreamStatus || health.upstreamStatus >= 200 && health.upstreamStatus < 300))) return status('ok', '', fields)
     if (health.upstreamReachable === true) return status('degraded', health.upstreamStatus ? 'DSH_HTTP_' + health.upstreamStatus : 'DSH_HTTP_ERROR', fields)
@@ -234,13 +237,21 @@
       }
     }
 
-    check() {
+    check({ fresh = true } = {}) {
       const sample = this.current()
       const { connection } = sample
       if (!connection.token || !this.options.online()) return Promise.resolve(null)
-      if (sample.task && !sample.controller?.signal.aborted && sample.controller) return sample.task
+      if (sample.task && !sample.controller?.signal.aborted && sample.controller) {
+        if (fresh && sample.freshSkipped) {
+          return sample.task.then(() => this.sample === sample && connection.valid() ? this.check() : null)
+        }
+        if (fresh) sample.requestFresh = true
+        return sample.task
+      }
       const controller = new AbortController()
       sample.controller = controller
+      sample.requestFresh = fresh
+      sample.freshSkipped = false
       const started = nowMs()
       const valid = () => this.sample === sample && sample.controller === controller && connection.valid() && !controller.signal.aborted
       const read = (probe, timeout) => readWithDeadline(async signal => {
@@ -272,16 +283,23 @@
         }
         this.options.changed()
       }
-      // Start both reads immediately. A slow upstream cannot delay gateway liveness.
-      const live = read('live', 3500).then(result => report(result, true))
-      const fresh = read('fresh', FRESH_PROBE_MS).then(result => report(result, false))
+      const healthCheck = read('live', 3500).then(async result => {
+        report(result, true)
+        if (!valid()) return
+        // The gateway refreshes its snapshot itself. Confirm a fault or an old
+        // sample with a fresh probe after publishing gateway liveness.
+        const current = sample.upstreamAt && nowMs() - sample.upstreamAt < EVIDENCE_MS
+        if (sample.requestFresh || !result.health || !current || sample.upstream.state !== 'ok') {
+          report(await read('fresh', FRESH_PROBE_MS), false)
+        } else sample.freshSkipped = true
+      })
       const auth = this.options.pollUrl && started - (sample.auth.at || 0) >= EVIDENCE_MS
         ? checkEventPoll(this.options.pollUrl(connection), this.options.headers(connection), 'mux', controller.signal).then(result => {
           if (valid() && (sample.auth.at || 0) <= started && (result.ok || result.auth)) {
             this.observeAuth(connection, result.auth || 200)
           }
         }) : null
-      sample.task = Promise.all([live, fresh, auth]).then(() => {
+      sample.task = Promise.all([healthCheck, auth]).then(() => {
         if (!valid()) return null
         if (liveFailed && freshFailed && sample.provenAt < started) {
           sample.failed++
@@ -309,7 +327,12 @@
       else if (links.auth.code === 'PAIRING_REQUIRED') primary = 'pairing'
       else if (links.auth.code === 'AUTH_REJECTED') primary = 'auth'
       else if (links.gateway.state === 'unavailable') primary = 'gatewayOffline'
-      else if (upstream.state === 'unavailable') primary = 'dshOffline'
+      else if (upstream.state === 'unavailable') {
+        primary = upstream.phase === 'starting' ? 'dshStarting'
+          : upstream.phase === 'stopped' ? 'dshStopped'
+            : upstream.phase === 'timeout' ? 'dshTimeout'
+              : 'dshOffline'
+      }
       else if (upstream.state === 'degraded') primary = 'dshDegraded'
       else if (recovering) primary = 'recovering'
       else if (upstream.state !== 'ok') primary = 'checking'
@@ -326,6 +349,8 @@
   const PROBE_TIMEOUT_MS = 6000
   const STABLE_WS_MS = 30000
   const FALLBACK_MIN_SPAN_MS = 10000
+  // A page hidden longer than this cannot rely on surviving NAT/app-suspend.
+  const RESUME_PROBE_SKIP_MS = 60000
 
   function socketId() {
     const bytes = root.crypto?.getRandomValues?.(new Uint8Array(16))
@@ -552,6 +577,9 @@
 
     suspend() {
       this.pollLoop.stop()
+      // Remember when the page went away: after a long freeze the retained
+      // socket is usually dead and the 6s continuity probe only delays recovery.
+      this.suspendedAt = nowMs()
       for (const kind of CHANNELS) {
         const channel = this.channels[kind]
         this.cancelProbe(channel)
@@ -563,12 +591,23 @@
     }
 
     resume() {
+      const suspendedFor = this.suspendedAt ? nowMs() - this.suspendedAt : 0
+      this.suspendedAt = 0
       for (const kind of CHANNELS) {
         const channel = this.channels[kind]
         channel.failures = 0
         channel.firstFailure = 0
         channel.attemptCount = 0
-        if (channel.socket && channel.openedAt) this.verify(kind, true)
+        if (!channel.socket || !channel.openedAt) continue
+        if (suspendedFor >= RESUME_PROBE_SKIP_MS) {
+          // The socket through a frozen browser is almost certainly gone; probing
+          // it costs the full timeout before the replacement connection starts.
+          this.close(kind)
+          this.setLink(kind, 'recovering', 'WS_RESUME_REPLACED')
+          void this.open(kind)
+        } else {
+          this.verify(kind, true)
+        }
       }
       this.repair()
     }
@@ -626,6 +665,8 @@
       unconfigured: ['未连接', 'Connect host'], deviceOffline: ['设备离线', 'Device offline'],
       pairing: ['需配对', 'Pair device'], auth: ['鉴权失败', 'Access denied'],
       gatewayOffline: ['网关无响应', 'Gateway not responding'], dshOffline: ['DSH 无响应', 'DSH not responding'],
+      dshStarting: ['DSH 启动中', 'DSH starting'], dshStopped: ['DSH 未启动', 'DSH not running'],
+      dshTimeout: ['DSH 响应超时', 'DSH timed out'],
       dshDegraded: ['DSH 响应异常', 'DSH response error'], recovering: ['恢复连接中', 'Reconnecting'],
       checking: ['检查连接中', 'Checking connection'], poll: ['轮询接收中', 'Polling'],
       online: ['已连接', 'Connected'], partial: ['实时部分可用', 'Realtime partially available']

@@ -1786,6 +1786,7 @@ let UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
 let UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
 let UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
 let UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
+let upstreamReadScope = new AbortController()
 /** Point the gateway at another loopback DSH origin without restarting the process. */
 function applyUpstream(value) {
   let next
@@ -1794,19 +1795,108 @@ function applyUpstream(value) {
   if (next.username || next.password || next.search || next.hash) return null
   const host = next.hostname.replace(/^\[|\]$/g, '')
   if (!['127.0.0.1', 'localhost', '::1'].includes(host)) return null
+  if (next.origin === UPSTREAM.origin) return UPSTREAM.origin
+  stopCompatibleEventCollectors()
+  upstreamReadScope.abort(new Error('DSH upstream changed'))
+  upstreamReadScope = new AbortController()
   UPSTREAM = new URL(next.origin)
   UPSTREAM_HOSTNAME = UPSTREAM.hostname.replace(/^\[|\]$/g, '')
   UPSTREAM_TRANSPORT = UPSTREAM.protocol === 'https:' ? https : http
   UPSTREAM_PORT = Number(UPSTREAM.port) || (UPSTREAM.protocol === 'https:' ? 443 : 80)
   UPSTREAM_AUTHORITY = `${UPSTREAM.hostname}${UPSTREAM.port ? ':' + UPSTREAM.port : ''}`
   upstreamApiFlavor = 'unknown'
+  upstreamApiAuthRejected = false
   upstreamApiFlavorProbe = null
   upstreamApiFlavorCheckedAt = 0
   healthProbeState = { ok: false, reachable: false, status: 0, checkedAt: 0, error: '' }
-  try { void startCompatibleEventCollectors().catch(() => {}) } catch {}
+  healthProbeTask = null
   try { void loginAutostart.refresh().catch(() => {}) } catch {}
   void refreshHealthProbe(true).catch(() => {})
   return UPSTREAM.origin
+}
+// DSH desktop binds a fresh random loopback port on every launch. A gateway that
+// started before DSH (Windows logon autostart) therefore holds the previous
+// session's origin, and the plugin hot swap is the only thing that used to correct
+// it. The plugin writes the live origin to the launch config on every apply, so a
+// dead upstream can be repaired without waiting for a client request.
+const UPSTREAM_DISCOVERY_MS = durationEnv('GATEWAY_UPSTREAM_DISCOVERY_MS', 2000, 500, 60000)
+const UPSTREAM_STARTING_GRACE_MS = durationEnv('GATEWAY_UPSTREAM_STARTING_GRACE_MS', 60000, 5000, 10 * 60 * 1000)
+let upstreamSource = 'env'
+let upstreamEverReachable = false
+let upstreamDiscoveryTask = null
+let upstreamDiscoveryAt = 0
+
+/** Loopback origin recorded by the plugin for the DSH instance that last started. */
+function launchUpstreamHint() {
+  try {
+    const stat = fs.statSync(DSH_LAUNCH_FILE)
+    if (!stat.isFile() || stat.size > 64 * 1024) return ''
+    const config = JSON.parse(fs.readFileSync(DSH_LAUNCH_FILE, 'utf8'))
+    const value = typeof config?.upstream === 'string' ? config.upstream.trim() : ''
+    if (!value || value.length > 200) return ''
+    const url = new URL(value)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    if (url.username || url.password || url.search || url.hash) return ''
+    if (!['127.0.0.1', 'localhost', '::1'].includes(url.hostname.replace(/^\[|\]$/g, ''))) return ''
+    if (!Number(url.port)) return ''
+    return url.origin
+  } catch { return '' }
+}
+
+async function originAnswers(origin) {
+  try {
+    // Deliberately without the DSH session cookie: this only proves a listener,
+    // and a squatter on a recycled loopback port must never receive credentials.
+    const response = await fetch(new URL(DSH_HEALTH_PATH, origin), {
+      signal: AbortSignal.timeout(1500),
+      redirect: 'manual',
+      cache: 'no-store',
+    })
+    void response.body?.cancel().catch(() => {})
+    // Any answer below 5xx proves a listener; the health probe grades it properly.
+    return response.status < 500
+  } catch { return false }
+}
+
+/** Adopt the launch-config origin when the configured upstream is dead. */
+function discoverUpstream(reason = '') {
+  if (upstreamDiscoveryTask) return upstreamDiscoveryTask
+  if (Date.now() - upstreamDiscoveryAt < UPSTREAM_DISCOVERY_MS) return Promise.resolve(false)
+  upstreamDiscoveryAt = Date.now()
+  const task = (async () => {
+    const candidate = launchUpstreamHint()
+    if (!candidate || candidate === UPSTREAM.origin) return false
+    if (!await originAnswers(candidate)) return false
+    if (candidate === UPSTREAM.origin) return false
+    const applied = applyUpstream(candidate)
+    if (!applied) return false
+    upstreamSource = 'launch-file'
+    recordCompatibility('upstream-discovery', { reason, status: 200 })
+    console.log('[upstream] 采用 DSH 启动配置: ' + applied)
+    return true
+  })().catch(() => false).finally(() => { if (upstreamDiscoveryTask === task) upstreamDiscoveryTask = null })
+  upstreamDiscoveryTask = task
+  return task
+}
+
+function watchDshLaunchFile() {
+  try {
+    const watcher = fs.watch(path.dirname(DSH_LAUNCH_FILE), { persistent: false }, (_event, file) => {
+      if (file && file !== path.basename(DSH_LAUNCH_FILE)) return
+      void discoverUpstream('launch-file')
+    })
+    watcher.on('error', () => watcher.close())
+  } catch {}
+}
+
+function upstreamPhase() {
+  if (!healthProbeState.checkedAt) return 'checking'
+  if (healthProbeState.ok) return 'ready'
+  if (healthProbeState.reachable) return 'http-error'
+  if (healthProbeState.code === 'DSH_PROBE_TIMEOUT') return 'timeout'
+  if (upstreamEverReachable) return 'unreachable'
+  // Never answered since this process started: DSH is still booting, not hung.
+  return Date.now() - STARTED_AT < UPSTREAM_STARTING_GRACE_MS ? 'starting' : 'stopped'
 }
 const DSH_HEALTH_PATH = String(process.env.DSH_HEALTH_PATH || '/').startsWith('/')
   ? String(process.env.DSH_HEALTH_PATH || '/')
@@ -1842,6 +1932,31 @@ function dshUpstreamCookie() {
   } catch {
     return ''
   }
+}
+
+function watchUpstreamCookie() {
+  let lastCookie = dshUpstreamCookie()
+  try {
+    const watcher = fs.watch(path.dirname(DSH_UPSTREAM_COOKIE_FILE), { persistent: false }, (_event, file) => {
+      if (file && file !== path.basename(DSH_UPSTREAM_COOKIE_FILE)) return
+      const cookie = dshUpstreamCookie()
+      if (cookie === lastCookie) return
+      lastCookie = cookie
+      if (!cookie) return
+      const upstream = UPSTREAM
+      if (upstreamApiFlavor === 'unknown' || !healthProbeState.ok) {
+        healthProbeTask = null
+        void refreshHealthProbe(true)
+      }
+      // A probe already on the wire may still be using the previous cookie.
+      void Promise.resolve(upstreamApiFlavorProbe).then(async () => {
+        if (UPSTREAM !== upstream) return
+        if (upstreamApiFlavor === 'unknown') await startCompatibleEventCollectors()
+        if (UPSTREAM === upstream) reconnectUpstreamCollectors()
+      }).catch(() => {})
+    })
+    watcher.on('error', () => watcher.close())
+  } catch {} // Unsupported file watches still have the background probe.
 }
 
 function dshUpstreamHeaders(base = {}) {
@@ -1918,6 +2033,7 @@ const CAPABILITIES = Object.freeze({
   wsTicket: 1,
   streamContinuity: 2,
   eventPolling: 1,
+  eventsStream: 1,
   eventEpoch: 1,
   operations: 1,
   sessionContinuation: 1,
@@ -3270,6 +3386,7 @@ async function probeDshUpstream(timeoutMs = 2500) {
       signal: AbortSignal.timeout(Math.min(timeoutMs, UPSTREAM_REQUEST_TIMEOUT_MS)),
       cache: 'no-store',
     })
+    void probe.body?.cancel().catch(() => {})
     return {
       ok: probe.ok,
       reachable: true,
@@ -3505,8 +3622,11 @@ function dshEventChannelStatus() {
 }
 
 function reconnectDshEventCollectors() {
-  eventCollectors.mux?.reconnectNow()
-  eventCollectors.host?.reconnectNow()
+  if (upstreamApiFlavor === 'unknown') {
+    // The lifecycle operation already verified DSH HTTP. Start discovery now
+    // even if the background health snapshot has not refreshed yet.
+    void startCompatibleEventCollectors()
+  } else reconnectUpstreamCollectors()
 }
 
 async function runDshControlOperation(operation) {
@@ -3748,12 +3868,17 @@ const eventCollectors = { mux: null, host: null }
 // contract stable here so older DSH releases and newer generated Remotes can
 // both serve the same zero-build clients.
 let upstreamApiFlavor = 'unknown'
+let upstreamApiAuthRejected = false
 let upstreamApiFlavorProbe = null
 let upstreamApiFlavorCheckedAt = 0
 let upstreamApiFlavorChangedAt = 0
 let compatibleCollectorFlavor = ''
 let compatibleCollectorRestartScheduled = false
 const UPSTREAM_API_FLAVOR_RECHECK_MS = durationEnv('DSH_REMOTE_UPSTREAM_API_RECHECK_MS', 15_000, 3_000, 10 * 60_000)
+// A cold DSH scans session projections before it answers session/list. A 2.5s budget
+// reported "unknown" on those launches, and unknown used to strand the collectors on
+// the legacy protocol until a client request triggered another probe.
+const UPSTREAM_FLAVOR_PROBE_MS = durationEnv('GATEWAY_FLAVOR_PROBE_MS', 8000, 1000, 30000)
 const COMPATIBILITY_LOG_MAX = durationEnv('DSH_REMOTE_COMPATIBILITY_LOG_MAX', 80, 10, 500)
 const compatibilityLog = []
 
@@ -3798,7 +3923,10 @@ function scheduleCompatibleCollectorRestart() {
   compatibleCollectorRestartScheduled = true
   setImmediate(() => {
     compatibleCollectorRestartScheduled = false
-    void startCompatibleEventCollectors()
+    const upstream = UPSTREAM
+    void startCompatibleEventCollectors().then(() => {
+      if (UPSTREAM === upstream) reconnectUpstreamCollectors()
+    })
   })
 }
 const modernState = {
@@ -3823,29 +3951,42 @@ async function callUpstreamRemote(endpoint, args, rpcId = crypto.randomUUID(), s
     signal,
     redirect: 'manual',
   })
-  const body = await response.json().catch(() => null)
+  const body = await response.json().catch(error => {
+    if (signal.aborted) throw error
+    return null
+  })
   return { status: response.status, body }
 }
 
 async function detectUpstreamApiFlavor(force = false) {
-  const fresh = Date.now() - upstreamApiFlavorCheckedAt < UPSTREAM_API_FLAVOR_RECHECK_MS
-  if (!force && upstreamApiFlavor !== 'unknown' && fresh) return upstreamApiFlavor
-  if (!force && upstreamApiFlavorProbe) return upstreamApiFlavorProbe
+  // RPCs use the confirmed protocol immediately while recovery probes run separately.
+  if (!force && upstreamApiFlavor !== 'unknown') return upstreamApiFlavor
+  if (upstreamApiFlavorProbe) return upstreamApiFlavorProbe
   const upstream = UPSTREAM
-  const task = (async () => {
+  // Declared before the probe: a synchronous throw inside the IIFE reaches the
+  // `finally` before `task` would be assigned, which used to surface as a TDZ
+  // error that hid the real failure.
+  let task
+  task = (async () => {
     try {
-      const signal = AbortSignal.timeout(Math.min(2500, UPSTREAM_REQUEST_TIMEOUT_MS))
+      const signal = AbortSignal.timeout(Math.min(UPSTREAM_FLAVOR_PROBE_MS, UPSTREAM_REQUEST_TIMEOUT_MS))
       const probe = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
       let detected
+      let authRejected = probe.status === 401 || probe.status === 403
       if (isSessionListReply(probe.status, probe.body)) {
         detected = 'modern'
       } else if ([404, 405, 501].includes(probe.status) || (probe.status >= 200 && probe.status < 300)) {
         // A missing slash route or an HTML response alone does not establish legacy support.
+        // The legacy probe needs its own budget: reusing the modern signal meant a probe
+        // that consumed the timeout aborted the fallback immediately.
         const raw = JSON.stringify({ type: 'client-request', rpcId: crypto.randomUUID(), method: 'session.list', payload: {} })
-        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, signal)
+        const legacySignal = AbortSignal.timeout(Math.min(UPSTREAM_FLAVOR_PROBE_MS, UPSTREAM_REQUEST_TIMEOUT_MS))
+        const legacy = await forwardLegacyRpc(new URL('/api/session.list', upstream), raw, false, legacySignal)
         if (isSessionListReply(legacy.status, parseRpcJson(legacy.raw))) detected = 'legacy'
+        authRejected = legacy.status === 401 || legacy.status === 403
       }
       if (UPSTREAM !== upstream) return upstreamApiFlavor
+      upstreamApiAuthRejected = authRejected
       const previous = upstreamApiFlavor
       if (detected) upstreamApiFlavor = detected
       if (detected === 'modern') {
@@ -3861,7 +4002,7 @@ async function detectUpstreamApiFlavor(force = false) {
       // 把 unknown 定格成 legacy 会让新版 DSH 被永久当旧服务器探测，
       // events 双流从此连不上（websocket error 循环）。保持 unknown，
       // 下一轮 recheck 再探；已有明确 flavor 的也不因瞬断回退。
-      recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
+      if (UPSTREAM === upstream) recordCompatibility('protocol-probe-failed', { detail: error?.message || error })
     } finally {
       if (upstreamApiFlavorProbe === task) {
         upstreamApiFlavorCheckedAt = Date.now()
@@ -3994,9 +4135,10 @@ async function readModernSessionImage(payload, rpcId) {
   return legacyEnvelope(rpcId, modernError('The image could not be verified in this session.', 'session/attachment-not-in-history'))
 }
 
-async function refreshModernSessions() {
-  const response = await callUpstreamRemote('session/list', { _request: {} })
-  if (response.status === 200 && response.body?.result?.ok) updateModernSessions(response.body.result.value?.items)
+async function refreshModernSessions(signal) {
+  const upstream = UPSTREAM
+  const response = await callUpstreamRemote('session/list', { _request: {} }, undefined, signal)
+  if (UPSTREAM === upstream && response.status === 200 && response.body?.result?.ok) updateModernSessions(response.body.result.value?.items)
   return response
 }
 
@@ -4087,7 +4229,7 @@ function scheduledExecution(records, messageId, running) {
   return running && stepped ? 'running' : 'unverified'
 }
 
-async function translateModernRpc(method, payload, rpcId, strictReceipt = false) {
+async function translateModernRpc(method, payload, rpcId, strictReceipt = false, readSignal) {
   const migrationFailure = response => method === 'session.history' && /cannot safely transform unclassified message source|migration-required|source v0 artifact remains unchanged/i.test(JSON.stringify(response.body?.result?.error || {}))
   const migrationReply = () => legacyEnvelope(rpcId, modernError('The source session format cannot be migrated by DSH. Update DSH and open the original session there before retrying; Remote will not rewrite its log.', 'session/migration-required', { sessionId: payload.sessionId }))
   let endpoint = ''
@@ -4119,7 +4261,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyEnvelope(rpcId, { ok: true, value: modernState.workspaces })
   }
   if (method === 'session.list') {
-    const response = await refreshModernSessions()
+    const response = await refreshModernSessions(readSignal)
     if (modernResponseNeedsLegacyFallback(response)) return legacyFallback('generated RPC session/list unavailable')
     return response.body || legacyEnvelope(rpcId, modernError('DSH session/list returned no JSON response'))
   }
@@ -4127,7 +4269,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
   if (method === 'session.history') {
     let summary = modernState.sessions.get(payload.sessionId)
     if (!summary) {
-      await refreshModernSessions()
+      await refreshModernSessions(readSignal)
       summary = modernState.sessions.get(payload.sessionId)
     }
     if (summary?.formatStatus === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
@@ -4137,7 +4279,7 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (isChild || summary?.projections?.kind === 'cached' || !modernState.followedSessions?.has(payload.sessionId)) {
       // Cached storage watermarks are not connected stream sequence numbers.
       // Child logs also need a fresh durable cursor and Host address validation.
-      const projection = await callUpstreamRemote('session/projections', { request: { sessionId: payload.sessionId } }, rpcId)
+      const projection = await callUpstreamRemote('session/projections', { request: { sessionId: payload.sessionId } }, rpcId, readSignal)
       if (!projection.body?.result?.ok) return migrationFailure(projection) ? migrationReply() : projection.body || legacyEnvelope(rpcId, modernError('DSH history cursor unavailable'))
       if (projection.body.result.value?.kind === 'migration-required') return legacyEnvelope(rpcId, modernError('Open the source session in DSH to complete migration, then refresh.', 'session/migration-required', { sessionId: payload.sessionId }))
       throughSeq = projection.body.result.value?.asOfSeq
@@ -4278,6 +4420,25 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     if (!payload?.sessionId) return legacyFallback('session id required for session references')
     endpoint = 'sessionReferenceResolver/candidates'
     args = { agentId: payload.sessionId, query: String(payload.query || '') }
+  } else if (method === 'cotTranslation.limits') {
+    // Optional bundle: a Host without it rejects the generated endpoint and
+    // the client simply keeps the original reasoning.
+    endpoint = 'cotTranslation/limits'
+    args = {}
+  } else if (method === 'cotTranslation.translate') {
+    const language = typeof payload?.targetLanguage === 'string' ? payload.targetLanguage : ''
+    if (typeof payload?.text !== 'string' || !payload.text || payload.text.length > 20000
+      || !/^(?:auto|[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*)$/.test(language)) {
+      return legacyEnvelope(rpcId, modernError('Invalid translation request.', 'cotTranslation/invalid-request'))
+    }
+    endpoint = 'cotTranslation/translate'
+    args = { request: {
+      text: payload.text,
+      targetLanguage: language,
+      ...(typeof payload.sessionId === 'string' && payload.sessionId.length > 0 && payload.sessionId.length <= 256 ? { sessionId: payload.sessionId } : {}),
+      ...(['google', 'bing', 'deepseek-account', 'deepseek-official'].includes(payload.provider) ? { provider: payload.provider } : {}),
+      ...(typeof payload.sourceLanguage === 'string' && payload.sourceLanguage.length > 0 && payload.sourceLanguage.length <= 32 ? { sourceLanguage: payload.sourceLanguage } : {}),
+    } }
   } else if (method.startsWith('goal.')) {
     const verb = method.slice('goal.'.length)
     if (!['create', 'edit', 'pause', 'resume', 'complete', 'clear'].includes(verb)) return legacyFallback('no generated RPC adapter')
@@ -4336,7 +4497,10 @@ async function translateModernRpc(method, payload, rpcId, strictReceipt = false)
     return legacyFallback('no generated RPC adapter')
   }
 
-  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId) : await callUpstreamRemote(endpoint, args, rpcId)
+  // Translation may wait on a provider call or Session activation; it gets its own
+  // deadline instead of the generic upstream RPC bound.
+  const operationSignal = method === 'cotTranslation.translate' ? AbortSignal.timeout(120000) : undefined
+  let response = method === 'session.history' ? await readModernSessionPage(args.request, rpcId, readSignal) : await callUpstreamRemote(endpoint, args, rpcId, operationSignal)
   let receiptStage = 'modern-request'
   if (method.startsWith('schedule.')) {
     if (response.status === 403 || modernResponseNeedsLegacyFallback(response)) return legacyEnvelope(rpcId, hostStateError(response, 'schedule/unsupported'))
@@ -4501,6 +4665,7 @@ function pushEvent(kind, full, raw = JSON.stringify(full)) {
   while (buf.length > 1 && (buf.length > EVENT_BUFFER_MAX || buf.retainedBytes > EVENT_BUFFER_MAX_BYTES)) buf.retainedBytes -= buf.shift().bytes
   rememberCollectorReplay(kind, full, raw)
   broadcastCollectorFrame(kind, raw)
+  fanOutEventStream(kind, record)
   flushEventPollWaiters(kind)
 }
 
@@ -4560,6 +4725,117 @@ function flushEventPollWaiters(kind) {
     const payload = eventPollPayload(kind, waiter.since, true, waiter.epoch)
     if (payload.events.length || payload.reset) finishEventPollWaiter(waiter, true)
   }
+}
+
+// ---------- 事件流（SSE） ----------
+// A long-lived stream removes the per-round handshake of the long poll and gives
+// a native foreground service a transport that is independent of the WebView.
+// Frames reuse the poll payload contract so a client can switch transports and
+// keep the same `since` cursor.
+const eventStreamClients = { mux: new Set(), host: new Set() }
+const EVENT_STREAM_HEARTBEAT_MS = durationEnv('GATEWAY_EVENT_STREAM_HEARTBEAT_MS', 15000, 5000, 60000)
+const EVENT_STREAM_MAX_CLIENTS = durationEnv('GATEWAY_EVENT_STREAM_MAX_CLIENTS', 32, 1, 512)
+const EVENT_STREAM_BUFFER_MAX = 512 * 1024
+
+function sendEventStreamFrame(res, event, payload) {
+  if (res.destroyed || res.writableEnded) return false
+  // A phone that stops reading must not retain an unbounded host queue; it
+  // reconnects with its cursor and replays from the buffer instead.
+  if (res.writableLength > EVENT_STREAM_BUFFER_MAX) return false
+  try {
+    res.write('event: ' + event + '\ndata: ' + JSON.stringify(payload) + '\n\n')
+    return true
+  } catch { return false }
+}
+
+function dropEventStreamClient(client) {
+  const set = eventStreamClients[client.kind]
+  if (!set || !set.delete(client)) return
+  clearInterval(client.heartbeat)
+  try { client.res.end() } catch {}
+}
+
+function fanOutEventStream(kind, record) {
+  const set = eventStreamClients[kind]
+  if (!set?.size) return
+  const payload = { ok: true, kind, epoch: EVENT_STREAM_EPOCH, since: record.seq - 1,
+    latestSeq: record.seq, truncated: false, reset: false, waitSupported: true,
+    baseline: [], events: [record] }
+  for (const client of [...set]) {
+    if (!sendEventStreamFrame(client.res, 'batch', payload)) dropEventStreamClient(client)
+  }
+}
+
+function serveEventStream(req, res, url) {
+  if (req.method === 'OPTIONS') {
+    cors(res)
+    res.writeHead(204)
+    res.end()
+    return
+  }
+  if (req.method !== 'GET') {
+    res.writeHead(405, { allow: 'GET, OPTIONS' })
+    res.end()
+    return
+  }
+  if (!authorized(req, url)) {
+    authFailures++
+    touchDevice(req, { failedAuth: true })
+    cors(res)
+    res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'unauthorized' }))
+    return
+  }
+  const kind = url.searchParams.get('kind')
+  if (kind !== 'mux' && kind !== 'host') {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-kind', detail: 'kind 必须是 mux 或 host' }))
+    return
+  }
+  if (eventStreamClients[kind].size >= EVENT_STREAM_MAX_CLIENTS) {
+    cors(res)
+    res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'too-many-streams' }))
+    return
+  }
+  const sinceRaw = url.searchParams.get('since')
+  const since = sinceRaw === null ? 0 : Number(sinceRaw)
+  if (!Number.isSafeInteger(since) || since < 0) {
+    cors(res)
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ error: 'bad-since', detail: 'since 必须是非负整数' }))
+    return
+  }
+  const epoch = String(url.searchParams.get('epoch') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 96)
+  const withPending = url.searchParams.get('pending') === '1'
+  touchDevice(req)
+  cors(res)
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  })
+  res.write(':connected\n\n')
+  // Replay under the same reset/baseline rules as the incremental poll so a
+  // client that switches transports keeps exactly one cursor.
+  sendEventStreamFrame(res, 'batch', eventPollPayload(kind, since, true, epoch, withPending))
+  const client = { kind, req, res, heartbeat: null }
+  eventStreamClients[kind].add(client)
+  client.heartbeat = setInterval(() => {
+    if (res.destroyed || res.writableEnded) { dropEventStreamClient(client); return }
+    try {
+      // Keeps proxies and the device "online" bookkeeping alive without events.
+      res.write(':hb\n\n')
+      touchDevice(req)
+    } catch { dropEventStreamClient(client) }
+  }, EVENT_STREAM_HEARTBEAT_MS)
+  client.heartbeat.unref?.()
+  const closed = () => dropEventStreamClient(client)
+  req.once('close', closed)
+  res.once('close', closed)
+  res.once('error', closed)
 }
 
 function serveWsTicket(req, res, url) {
@@ -4725,11 +5001,11 @@ function startEventCollector(kind) {
       if (finished) return
       finished = true
       clearConnectTimer()
+      if (stopped) return
       state.connected = false
       state.lastCloseCode = Number(closeCode) || 0
       state.lastCloseReason = String(closeReason || '')
       if (ws === current) ws = null
-      if (stopped) return
       state.reconnects++
       schedule()
     }
@@ -4763,7 +5039,7 @@ function startEventCollector(kind) {
       finishAndRetry(ev?.code, ev?.reason)
     }
     current.onerror = (err) => {
-      if (finished) return
+      if (finished || stopped) return
       state.lastError = String(err?.error?.message || err?.message || 'websocket error')
       finishAndRetry()
       try { current.close() } catch {}
@@ -5120,6 +5396,7 @@ function startModernEventCollector() {
   let retryTimer = null
   let connectTimer = null
   let attempt = 0
+  let finishConnection = null
   const sessionStreams = new Map()
   const syncSessions = () => syncModernSessionStreams(ws, sessionStreams)
   const interestTimer = setInterval(syncSessions, 15000)
@@ -5161,6 +5438,7 @@ function startModernEventCollector() {
       if (finished) return
       finished = true
       if (ws !== current) return
+      finishConnection = null
       clearTimeout(connectTimer)
       for (const sessionId of sessionStreams.keys()) forgetModernSessionStream(sessionId)
       sessionStreams.clear()
@@ -5178,6 +5456,7 @@ function startModernEventCollector() {
       if (ws === current) ws = null
       if (!stopped) schedule()
     }
+    finishConnection = finish
     connectTimer = setTimeout(() => {
       finish(0, '', 'websocket connect timeout')
       try { current.close() } catch {}
@@ -5252,21 +5531,38 @@ function startModernEventCollector() {
       clearTimeout(retryTimer)
       clearTimeout(connectTimer)
       clearInterval(interestTimer)
-      for (const sessionId of sessionStreams.keys()) forgetModernSessionStream(sessionId)
-      sessionStreams.clear()
-      try { ws?.close() } catch {}
+      const socket = ws
+      finishConnection?.()
+      try { socket?.close() } catch {}
     },
   }
 }
 
-async function startCompatibleEventCollectors() {
-  const flavor = await detectUpstreamApiFlavor()
-  if (compatibleCollectorFlavor === flavor && eventCollectors.mux) return
-  for (const collector of new Set(Object.values(eventCollectors).filter(Boolean))) {
-    try { collector.close?.() } catch {}
+function reconnectUpstreamCollectors() {
+  for (const collector of new Set(Object.values(eventCollectors))) collector?.reconnectNow()
+}
+
+function stopCompatibleEventCollectors() {
+  for (const collector of new Set(Object.values(eventCollectors))) collector?.close()
+  eventCollectors.mux = eventCollectors.host = null
+  compatibleCollectorFlavor = ''
+  for (const state of Object.values(eventCollectorState)) {
+    state.connected = false
+    state.attempt = 0
+    state.lastError = ''
   }
-  eventCollectors.mux = null
-  eventCollectors.host = null
+}
+
+async function startCompatibleEventCollectors() {
+  const upstream = UPSTREAM
+  const flavor = await detectUpstreamApiFlavor()
+  if (UPSTREAM !== upstream) return
+  if (flavor === 'unknown' && upstreamApiAuthRejected) {
+    stopCompatibleEventCollectors()
+    return
+  }
+  if (compatibleCollectorFlavor === flavor && eventCollectors.mux) return
+  stopCompatibleEventCollectors()
   compatibleCollectorFlavor = flavor
   recordCompatibility('collector-mode', { detail: flavor })
   if (flavor === 'modern') {
@@ -7787,6 +8083,8 @@ const ADAPTIVE_RPC_METHODS = new Set([
   'subagent.interrupt', 'commands.list', 'fileReferences.list',
   'sessionReferenceResolver.candidates', 'settings.describe', 'settings.mutate', 'settings.openDocument',
   'credentials.describe', 'credentials.set', 'credentials.unset', 'llm.providers', 'llm.discoverModels',
+  // Reasoning machine translation from the optional cot-translation bundle.
+  'cotTranslation.limits', 'cotTranslation.translate',
 ])
 
 function readApiRequest(req, maxBytes = 4 * 1024 * 1024) {
@@ -8146,6 +8444,7 @@ async function proxyModernApi(req, res, url) {
   if (url.pathname === '/api/dsh-context/detail') return false
   if (await detectUpstreamApiFlavor() !== 'modern') return false
   let raw = ''
+  let cancelRead
   try {
     raw = await readApiRequest(req)
     const body = JSON.parse(raw || '{}')
@@ -8188,10 +8487,19 @@ async function proxyModernApi(req, res, url) {
       sendHttpBody(res, 403, { 'content-type': 'application/json; charset=utf-8' }, JSON.stringify({ error: 'host-state/access-denied' }))
       return true
     }
-    const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId)
+    let readSignal
+    if (body.method === 'session.list' || body.method === 'session.history') {
+      const controller = new AbortController()
+      cancelRead = () => controller.abort()
+      res.once('close', cancelRead)
+      if (res.destroyed) cancelRead()
+      readSignal = AbortSignal.any([controller.signal, upstreamReadScope.signal, AbortSignal.timeout(UPSTREAM_REQUEST_TIMEOUT_MS)])
+    }
+    const translated = await translateModernRpc(body.method, body.payload || {}, body.rpcId, false, readSignal)
+    if (res.destroyed) return true
     if (translated?.__dshRemoteLegacyFallback) {
       recordCompatibility('modern-legacy-fallback', { method: body.method, detail: translated.reason })
-      const legacy = await forwardLegacyRpc(url, raw)
+      const legacy = await forwardLegacyRpc(url, raw, true, readSignal)
       sendBufferedUpstreamResponse(res, legacy)
       return true
     }
@@ -8199,12 +8507,16 @@ async function proxyModernApi(req, res, url) {
     sendHttpBody(res, 200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }, JSON.stringify(translated), compressibleRpc(req))
     return true
   } catch (error) {
+    if (res.destroyed) return true
+    const timeout = error?.name === 'TimeoutError'
     if (!res.headersSent) {
       cors(res)
-      res.writeHead(error.status === 413 ? 413 : 502, { 'content-type': 'application/json; charset=utf-8' })
+      res.writeHead(error.status === 413 ? 413 : timeout ? 504 : 502, { 'content-type': 'application/json; charset=utf-8' })
     }
-    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: 4 * 1024 * 1024 } : { error: 'upstream-incompatible', detail: String(error?.message || error) }))
+    if (!res.writableEnded) res.end(JSON.stringify(error.status === 413 ? { error: 'body-too-large', max: 4 * 1024 * 1024 } : { error: timeout ? 'upstream-timeout' : 'upstream-incompatible', detail: String(error?.message || error) }))
     return true
+  } finally {
+    if (cancelRead) res.off('close', cancelRead)
   }
 }
 
@@ -8615,11 +8927,23 @@ const DSH_PROBE_TIMEOUT_MS = durationEnv('DSH_PROBE_TIMEOUT_MS', 5000, 500, 6000
 function refreshHealthProbe(force = false) {
   if (healthProbeTask) return healthProbeTask
   if (!force && healthProbeState.checkedAt && Date.now() - healthProbeState.checkedAt < 5000) return Promise.resolve(healthProbeState)
-  healthProbeTask = probeDshUpstream(DSH_PROBE_TIMEOUT_MS).then(value => {
+  const upstream = UPSTREAM
+  const task = probeDshUpstream(DSH_PROBE_TIMEOUT_MS).then(value => {
+    if (UPSTREAM !== upstream || healthProbeTask !== task) return healthProbeState
+    const recovered = value.reachable && (!healthProbeState.reachable || (value.ok && !healthProbeState.ok))
     healthProbeState = { ...value, checkedAt: Date.now() }
+    if (value.ok && value.reachable) upstreamEverReachable = true
+    if (recovered) {
+      if (upstreamApiFlavor === 'unknown') scheduleCompatibleCollectorRestart()
+      else reconnectUpstreamCollectors()
+    }
+    // A dead configured origin usually means DSH restarted on a new port. Look for
+    // the origin the plugin recorded instead of waiting for a client request.
+    if (!value.reachable) void discoverUpstream('probe-failed')
     return healthProbeState
-  }).finally(() => { healthProbeTask = null })
-  return healthProbeTask
+  }).finally(() => { if (healthProbeTask === task) healthProbeTask = null })
+  healthProbeTask = task
+  return task
 }
 let controlDescriptionState = null
 let controlDescriptionTask = null
@@ -8693,6 +9017,9 @@ async function serveHealth(req, res, url) {
     upstreamStatus,
     upstreamCheckedAt: healthProbeState.checkedAt,
     upstreamChecking: !!healthProbeTask,
+    upstreamPhase: upstreamPhase(),
+    upstreamSource,
+    upstreamEverReachable,
     ...(upstreamCode ? { upstreamCode } : {}),
     ...(Number.isFinite(upstreamLatencyMs) ? { upstreamLatencyMs } : {}),
     ...(upstreamError ? { upstreamError } : {}),
@@ -8738,6 +9065,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/stats')) return serveStats(req, res, url)
     if (url.pathname === '/api/ws-ticket') return serveWsTicket(req, res, url)
     if (url.pathname === '/api/operations') return await serveOperations(req, res, url)
+    if (url.pathname === '/api/events.stream') return serveEventStream(req, res, url)
     if (url.pathname === '/api/events.poll') return serveEventPoll(req, res, url)
     if (url.pathname.startsWith('/remote/')) return proxyApi(req, res, url)
     if (url.pathname.startsWith('/api/')) return proxyApi(req, res, url)
@@ -9165,6 +9493,9 @@ server.listen(PORT, HOST, () => {
   restoreDshControl()
   relayHost.startSaved()
   void loginAutostart.refresh().catch(() => { console.error('[autostart] refresh failed; reopen login startup settings') })
+  watchUpstreamCookie()
+  watchDshLaunchFile()
+  void discoverUpstream('startup')
   void refreshHealthProbe()
   void dshControlDescription()
   const healthRefresh = setInterval(() => { void refreshHealthProbe(true); void dshControlDescription(true) }, 5000)
@@ -9182,8 +9513,13 @@ server.listen(PORT, HOST, () => {
     console.log('  提示: 监听在 127.0.0.1, 手机请改用 Tailscale serve 或设置 HOST=0.0.0.0')
   }
   console.log('  上游:  ' + UPSTREAM.origin + '  (Ctrl+C 退出)')
-  // 事件轮询缓冲：网关自身上游 WS 采集，断线自动重连
-  void startCompatibleEventCollectors()
+  // Reachability and credential updates drive discovery. The timer covers missed
+  // notifications and a protocol change on a listener whose URL stayed the same.
+  const protocolRecheck = setInterval(() => {
+    if (upstreamApiFlavor === 'unknown') void startCompatibleEventCollectors()
+    else if (!eventCollectorState.mux.connected || !eventCollectorState.host.connected) void detectUpstreamApiFlavor(true)
+  }, UPSTREAM_API_FLAVOR_RECHECK_MS)
+  protocolRecheck.unref?.()
   // 启动 8 秒后首查, 之后每 6 小时查一次 GitHub/镜像最新版
   setTimeout(() => checkForUpdates(false), 8000)
   setInterval(() => checkForUpdates(false), UPDATE_INTERVAL_MS)
