@@ -24,7 +24,7 @@ import { readTaskBoard } from './task-board.mjs'
 import { readPeakReminders } from './peak-reminders.mjs'
 import { serveSessionFile, watchSessionFiles } from './session-file.mjs'
 import { createSkillsAdapter } from './skills.mjs'
-import { registerDoctorSkill } from './doctor-skill.mjs'
+import { registerDoctorSkill, registerSkinSkill } from './doctor-skill.mjs'
 import { readDoctorTarget, watchDoctorWorkspaces } from './doctor-target.mjs'
 import { createRemoteExtensions, registerBuiltinExtensions, createExtensionPolicy, extensionAdministration } from './remote-extensions.mjs'
 import { createPagePackages } from './dshui-packages.mjs'
@@ -264,7 +264,7 @@ async function proxyGateway(path, method, body) {
         'x-dsh-remote-client': 'admin',
       },
       body: method === 'POST' ? body : undefined,
-      signal: AbortSignal.timeout(path === '/admin/api/feedback' ? 35000 : ['/admin/api/relay', '/admin/api/autostart'].includes(path) ? 20000
+      signal: AbortSignal.timeout(path === '/admin/api/feedback' ? 35000 : ['/admin/api/relay', '/admin/api/tree', '/admin/api/autostart'].includes(path) ? 20000
         : path.startsWith('/admin/api/dsh') || path === '/admin/api/updates' ? 15000 : 5000),
     })
     const json = await res.json().catch(() => ({ ok: false, error: `gateway ${res.status}` }))
@@ -1314,6 +1314,14 @@ function directSettingsOwner(req) {
   return (peer === '127.0.0.1' || peer === '::1') &&
     !['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-real-ip'].some(k => k in req.headers)
 }
+function localSettingsRequest(req) {
+  if (!directSettingsOwner(req) || req.headers.via || req.headers['x-forwarded-proto']) return false
+  const { host, origin } = req.headers
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host || '')) return false
+  if (req.headers['sec-fetch-site'] === 'cross-site') return false
+  return !origin || origin === (req.socket.encrypted ? 'https://' : 'http://') + host ||
+    /^dsh-app:\/\/[a-z0-9.-]+$/i.test(origin)
+}
 async function servePhoneSettings(req, res, ctx, peer) {
   res.setHeader('cache-control', 'no-store')
   res.setHeader('referrer-policy', 'no-referrer')
@@ -1328,6 +1336,8 @@ async function servePhoneSettings(req, res, ctx, peer) {
   }
   try {
     const value = JSON.parse(await readBody(req, 3 * 1024 * 1024))
+    if (['ownerTree', 'accessLog', 'noteAccess', 'kickAccess'].includes(value?.action) && !localSettingsRequest(req))
+      return sendJson(res, 403, { ok: false, code: 'FORBIDDEN' })
     return sendJson(res, 200, { ok: true, ...await phoneSettings(value, { local: directSettingsOwner(req) }) })
   } catch (error) {
     if (error.status === 413) res.setHeader('connection', 'close')
@@ -1337,28 +1347,34 @@ async function servePhoneSettings(req, res, ctx, peer) {
   }
 }
 
-async function serveExtensionGrants(req, res, ctx, peer) {
+async function serveLocalPackages(req, res, ctx, peer, skins = false) {
   res.setHeader('cache-control', 'no-store')
   const denied = () => sendJson(res,403,{ok:false,code:'LOCAL_OWNER_REQUIRED'})
   if (!directSettingsOwner(req) || req.method !== 'POST' || req.url.includes('?') ||
       req.headers['content-type'] !== 'application/json' || req.headers.via ||
       req.headers['x-forwarded-proto']) return denied()
   const client = req.headers['x-dsh-remote-client']
-  if (client === 'extension-owner') {
+  if (!skins && client === 'extension-owner') {
     if (!remoteCommandAuthorized(req)) return denied()
   } else {
     const host = req.headers.host
-    if (client !== 'admin' || !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) ||
+    const fromSettings = client === 'settings' && localSettingsRequest(req)
+    if (!fromSettings && (client !== 'admin' || !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) ||
         req.headers.origin !== (req.socket.encrypted ? 'https://' : 'http://') + host ||
-        (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) return denied()
+        (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin'))) return denied()
     if (typeof ctx.connection?.authorizeIndex === 'function') {
       if (!ctx.connection.authorizeIndex(req, res)) return
     } else if (peer?.principal?.kind !== 'owner') return denied()
   }
   try {
-    const raw = await readBody(req, 700 * 1024)
+    const raw = await readBody(req, skins ? 2 * 1024 * 1024 + 4096 : 700 * 1024)
     const input = JSON.parse(raw)
     const profile = detectProfile(ctx)
+    if (skins) {
+      if (!profile) return sendJson(res,503,{ok:false,code:'PROFILE_UNAVAILABLE'})
+      const { manageSkins } = await import('./skin-packages.mjs')
+      return sendJson(res,200,manageSkins(profile.dir,input))
+    }
     const runtime = remoteExtensions.get(ctx)
     if (!profile || !runtime) return sendJson(res,503,{ok:false,code:'PROFILE_UNAVAILABLE'})
     if (typeof input?.action === 'string' && input.action.startsWith('packages.')) {
@@ -1465,7 +1481,8 @@ async function serveStatic(req, res, ctx) {
     }
     return sendJson(res, 200, previews.get(ctx).read(params.get('sessionId'), true, params.get('live') === '1'))
   }
-  if (pathname === MOUNT + '/admin/api/extension-grants') return serveExtensionGrants(req, res, ctx)
+  if (pathname === MOUNT + '/admin/api/extension-grants') return serveLocalPackages(req, res, ctx)
+  if (pathname === MOUNT + '/admin/api/skin-packages') return serveLocalPackages(req, res, ctx, undefined, true)
   if (pathname === MOUNT + '/admin/api/phone-settings') return servePhoneSettings(req, res, ctx)
   if (pathname === `${MOUNT}/admin/api/browser-launch`) return serveBrowserLaunch(req, res, ctx)
   if (pathname === `${MOUNT}/api/doctor/target` || pathname === `${MOUNT}/admin/api/doctor-target`) {
@@ -1686,6 +1703,20 @@ async function serveStatic(req, res, ctx) {
       devices: [],
     })
     return
+  }
+  if (pathname === MOUNT+'/admin/api/tree') {
+    const local = ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress)
+    const host = String(req.headers.host||'').toLowerCase()
+    if (!local || !/^(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?$/.test(host) ||
+        req.method!=='POST'||req.headers['x-dsh-remote-client']!=='admin'||
+        ['forwarded','x-forwarded-for','x-real-ip','x-forwarded-host'].some(k=>req.headers[k])||
+        (req.headers.origin&&![`http://${host}`,`https://${host}`].includes(req.headers.origin))) {
+      return sendJson(res,403,{error:'LOCAL_MANAGEMENT_REQUIRED'})
+    }
+    const body=await readBody(req,350000)
+    const result=await proxyGateway('/admin/api/tree','POST',body)
+    res.setHeader('cache-control','no-store')
+    return sendJson(res,result?.status||502,result?.json||{error:'GATEWAY_UNAVAILABLE'})
   }
   const gatewayAdminMutations = new Map([
     [`${MOUNT}/admin/api/note`, '/note'],
@@ -2014,9 +2045,10 @@ export function apply(ctx) {
   dshListen = ctx.webServer
   dshHostContext = ctx
   saveDshLaunchConfig(ctx)
-  // Optional on older DSH: register the packaged read-only doctor skill when
+  // Optional on older DSH: register packaged skills when
   // the host exposes a skill registry. Failure never blocks the plugin.
   registerDoctorSkill(ctx)
+  registerSkinSkill(ctx)
   registerFileDeliveryTools(ctx, { gatewayBase, gatewayToken })
   watchDoctorWorkspaces(ctx)
   watchSessionFiles(ctx)
@@ -2033,8 +2065,12 @@ export function apply(ctx) {
     }), 'dsh-remote: local desktop preview producer')
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact', path: MOUNT + '/admin/api/extension-grants', auth: 'required',
-      handler: (req, res, peer) => serveExtensionGrants(req, res, ctx, peer),
+      handler: (req, res, peer) => serveLocalPackages(req, res, ctx, peer),
     }), 'dsh-remote: local extension grants')
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'exact', path: MOUNT + '/admin/api/skin-packages', auth: 'required',
+      handler: (req, res, peer) => serveLocalPackages(req, res, ctx, peer, true),
+    }), 'dsh-remote: local skin packages')
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact', path: MOUNT + '/admin/api/phone-settings', auth: 'required',
       handler: (req, res, peer) => servePhoneSettings(req, res, ctx, peer),

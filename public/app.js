@@ -4,7 +4,7 @@
 const I18N = window.I18N
 const t = (k, v) => I18N.t(k, v)
 I18N.init(window.APP_STR)
-// 投票是公开公告的低风险写入；网关不可达时允许 App 直连同一公网收集器托底。
+// 仅旧单选在没有网关地址或明确收到 401 时可直投，网络异常时不自动重发。
 // 普通反馈仍只走网关，避免绕过网关的鉴权与隐私处理。
 const DIRECT_POLL_FEEDBACK_URL = 'https://vm-0-2-ubuntu.tail1f6fc4.ts.net/submit'
 
@@ -150,6 +150,7 @@ for (const key of ['server', 'token']) {
       if (next === value) return
       cancelHistoryLoad()
       value = next; connectionGeneration++
+      if (state.versionWarningMode) closeAppVersionWarning()
       globalThis.DshCua?.reset()
       // Same authenticated host and credential. Invalidate old requests and
       // sockets, but leave the open conversation, editor and attachments intact.
@@ -160,6 +161,15 @@ for (const key of ['server', 'token']) {
         return
       }
       composerGeneration++
+      // Drafts can contain personal text. Never render them for another host.
+      state.announcementDrafts = null
+      state.announcementSubmitting = null
+      if (state.announcement) {
+        state.announcement = null
+        state.announcementItems = []
+        document.getElementById('announcement-poll-options')?.replaceChildren?.()
+        document.getElementById('modal-announcement')?.classList.add('hidden')
+      }
       window.DshSlashSuggestions?.close()
       window.DshImagePreview?.reset?.()
       clearTimeout(state.refreshTimer); state.refreshTimer = null
@@ -167,6 +177,8 @@ for (const key of ['server', 'token']) {
       state.hostInfo = null
       resetRealtimeConnection()
       if (typeof planReviewController !== 'undefined') planReviewController?.reset?.()
+      if (typeof turnDiffController !== 'undefined') turnDiffController?.reset?.()
+      if (typeof approveApproval === 'function') approveApproval.inFlight = null
       state.current = null; state.history = emptyHistory(); state.subagentSessions = {}; window.DshSubagents?.reset()
       state.composerFiles?.clear()
       state.models = { loaded: false, loading: false, groups: [], current: null, failures: [] }
@@ -769,7 +781,7 @@ async function safeRpc(method, payload, errText) {
     if (!connection.valid()) return null
     if (e.message === 'AUTH') authFailure()
     else if (e.status === 426) authFailure(426)
-    else toast(errText ? `${errText}：${e.message}` : e.message, 'err')
+    else if (method !== 'session.list' || !globalThis.DshDeviceHub?.pairing()) toast(errText ? `${errText}：${e.message}` : e.message, 'err')
     return null
   }
 }
@@ -878,6 +890,10 @@ function syncGroupToken(group, token) {
     delete server.cacheRelayPin
     delete server.cacheRelayOrigin
     delete server.pairing
+    delete server.treeHost
+    delete server.treeOwner
+    delete server.connectedTreeHost
+    delete server.computer
     delete server.relayOwner
     delete server.allowPlainRelay
     changed++
@@ -939,6 +955,8 @@ function loadServers() {
   const legacyToken = normalizedServerToken(state.token || LS.get('token', ''))
   state.servers = data.servers.filter(s => s && typeof s.url === 'string')
     .map(s => ({ id: s.id || newServerId(), url: s.url.replace(/\/+$/, ''), note: s.note || '', group: s.group || '默认', token: s.token == null ? legacyToken : normalizedServerToken(s.token),
+      ...(typeof s.computer === 'string' ? { computer: s.computer.slice(0,64) } : {}),
+      ...(typeof s.treeOwner==='string'&&typeof s.treeHost==='string'?{treeOwner:s.treeOwner,treeHost:s.treeHost}:{}),
       ...(s.allowPlainRelay === true ? { allowPlainRelay: true } : {}),
       ...(typeof s.relayOwner === 'string' && s.relayOwner ? { relayOwner: s.relayOwner } : {}),
       ...(s.pairing && /^[a-f0-9]{32}$/.test(s.pairing.id) && Array.isArray(s.pairing.excluded) ? { pairing: s.pairing } : {}),
@@ -952,12 +970,15 @@ function loadServers() {
   if (!state.groups.includes(state.activeGroup)) state.activeGroup = '默认'
   // 恢复当前连接地址
   const manual = state.groupActive[state.activeGroup]
-  const manualSrv = manual ? state.servers.find(s => s.id === manual) : null
-  const selected = manualSrv || activeServers()[0]
+  const addresses = activeServers()
+  const selected = addresses.find(s => s.id === manual) || addresses[0]
   state.server = selected?.url || ''
   if (selected) {
     state.token = serverToken(selected)
     LS.set('token', state.token)
+  } else if (state.servers.length || state.activeGroup !== '默认') {
+    // An empty saved group has no credential for the browser origin.
+    state.token = ''
   }
 }
 
@@ -972,13 +993,18 @@ function saveServers() {
   // 旧 key 保留但不再写入(回滚兼容)
 }
 
-function serverCandidates() {
+function serverCandidates(acrossGroups = false) {
   const group = activeServers()
-  const selected = group.find(s => s.id === state.groupActive[state.activeGroup])
-  const list = group.filter(s => !selected?.pairing || (serverToken(s) === serverToken(selected) &&
+  const selected = group.find(s => s.id === state.groupActive[state.activeGroup]) ||
+    group.find(s => s.url === state.server && serverToken(s) === state.token)
+  // Only automatic Android reconnects can borrow another group's verified
+  // routes. A manual choice, an unverified address or another key stays local.
+  const shared = acrossGroups && CAP?.isNativePlatform?.() && selected?.pairing?.id && state.autoSelect[state.activeGroup] !== false
+  const pool = shared ? state.servers.filter(s => state.autoSelect[s.group] !== false) : group
+  const list = pool.filter(s => !selected?.pairing || (serverToken(s) === serverToken(selected) &&
     (s.pairing?.id === selected.pairing.id || (!CAP?.isNativePlatform?.() && !s.pairing)))).map(s => ({ ...s, token: serverToken(s) }))
-  // 浏览器控制台: 当前页面(同源网关)也作为候选, 通常 0 跳内最快
-  if (!CAP?.isNativePlatform?.() && location.origin && !list.some(s => s.url === location.origin)) {
+  // Only an unconfigured browser may fall back to its own gateway.
+  if (!CAP?.isNativePlatform?.() && location.origin && !state.servers.length && !state.server && state.activeGroup === '默认') {
     list.push({ id: 'origin', url: location.origin, token: state.token, origin: true })
   }
   return list
@@ -1020,13 +1046,13 @@ async function selectFastestServer({ silent = false, reconnect = true, pairedUrl
   if (silent && globalThis.DshWebSession?.handle === state.token && state.token) return
   const request = selectFastestServer.request = (selectFastestServer.request || 0) + 1
   const connection = captureConnection(), group = state.activeGroup
-  const policy = JSON.stringify([state.autoSelect[group], state.groupActive[group], state.servers])
-  const valid = () => connection.valid() && request === selectFastestServer.request && state.activeGroup === group && policy === JSON.stringify([state.autoSelect[group], state.groupActive[group], state.servers])
+  const policy = JSON.stringify([state.autoSelect, state.groupActive, state.servers])
+  const valid = () => connection.valid() && request === selectFastestServer.request && state.activeGroup === group && policy === JSON.stringify([state.autoSelect, state.groupActive, state.servers])
   state.selectingServer = true
   try {
     if (!silent) toast(t('speed.testing'))
     // A new pairing must not switch to an unrelated saved host or the browser origin.
-    const candidates = serverCandidates().filter(server => !pairedUrls ||
+    const candidates = serverCandidates(silent && !pairedUrls).filter(server => !pairedUrls ||
       (pairedUrls.includes(server.url) && serverToken(server) === connection.token))
     let chosen = ''
     let chosenToken = state.token
@@ -1065,13 +1091,17 @@ async function selectFastestServer({ silent = false, reconnect = true, pairedUrl
       ms = best ? state.serverLatency[serverKey(best)] : Infinity
     } else {
       const manual = state.groupActive[state.activeGroup]
-      const manualSrv = manual ? state.servers.find(s => s.id === manual) : null
-      chosen = manualSrv ? manualSrv.url : (activeServers()[0]?.url || '')
-      chosenToken = manualSrv ? serverToken(manualSrv) : state.token
-      if (chosen && !silent) {
-        const key = serverKey(manualSrv || { url: chosen, token: state.token })
-        state.serverLatency[key] = await pingServer(chosen)
-        ms = state.serverLatency[key]
+      const target = candidates.find(s => s.id === manual) || candidates[0]
+      if (!target) { renderServers(); return null }
+      chosen = target.origin ? '' : target.url
+      chosenToken = serverToken(target)
+      if (chosen && (!silent||target.treeHost)) {
+        const key = serverKey(target)
+        const latency = await pingServer(chosen, chosenToken, target.pairing)
+        if(target.treeHost&&!Number.isFinite(latency))return null
+        if (!valid()) return null
+        state.serverLatency[key] = latency
+        ms = latency
       }
     }
 
@@ -1094,7 +1124,10 @@ async function selectFastestServer({ silent = false, reconnect = true, pairedUrl
       LS.set('token', state.token)
       if (state.autoSelect[state.activeGroup] !== false && best) {
         const srv = state.servers.find(s => s.id === best.id)
-        if (srv) state.groupActive[state.activeGroup] = srv.id
+        if (srv) {
+          if (srv.group && srv.pairing?.id) state.activeGroup = srv.group
+          state.groupActive[state.activeGroup] = srv.id
+        }
       }
       saveServers()
       syncBgConfig()
@@ -1124,7 +1157,7 @@ async function selectFastestServer({ silent = false, reconnect = true, pairedUrl
 }
 
 function serverTitle(s) {
-  return s.note || s.url
+  return s.note || displayServerUrl(s.url)
 }
 
 // Do not persist trust across app launches. A successful address response must
@@ -1202,7 +1235,15 @@ async function refreshPairedAddresses(retry = false) {
     const next = { id: book.id, port: book.port, localName: book.localName, excluded: pairing.excluded }
     const added = []
     for (const url of book.found) {
-      if (groupServers(group).some(s => s.url === url && serverToken(s) === connection.token)) continue
+      const saved = groupServers(group).find(s => s.url === url && serverToken(s) === connection.token)
+      if (saved) {
+        // found contains individually verified endpoints. Never infer identity from an advertised IP.
+        if (!saved.pairing && !saved.treeHost && !saved.connectedTreeHost) {
+          saved.pairing = { ...next, source: 'saved' }
+          added.push(saved)
+        }
+        continue
+      }
       const route = { id: newServerId(), url, note: '', group, token: connection.token, pairing: { ...next, source: 'auto' } }
       const linked = members.find(s => s.cacheRelayPin && s.cacheRelayOrigin)
       if (linked) { route.cacheRelayPin = linked.cacheRelayPin; route.cacheRelayOrigin = linked.cacheRelayOrigin }
@@ -1241,6 +1282,32 @@ async function refreshPairedAddresses(retry = false) {
   }
 }
 
+function groupSummary(group, servers) {
+  const count = servers.length
+  const current = servers.some(s => s.url === state.server && serverToken(s) === state.token)
+  return [
+    current && t('groups.connected'),
+    count === 1 ? t('groups.oneAddress') : t('groups.serverCount', { count }),
+    t(state.autoSelect[group] === false ? 'groups.manual' : 'groups.auto'),
+  ].filter(Boolean).join(' · ')
+}
+
+function filterHostGroups() {
+  const input = $('host-filter')
+  const enabled = state.groups.length >= 4
+  $('host-search').classList.toggle('hidden', !enabled)
+  if (!enabled || input.dataset.group !== state.activeGroup) input.value = ''
+  input.dataset.group = state.activeGroup
+  const query = input.value.trim().toLowerCase()
+  let matches = 0
+  $('server-list').querySelectorAll('[data-group]').forEach(card => {
+    const match = card.dataset.group.toLowerCase().includes(query)
+    card.classList.toggle('hidden', !match)
+    if (match) matches++
+  })
+  $('host-results').textContent = matches ? '' : t('groups.none')
+}
+
 function renderGroupSelect() {
   const label = $('group-select-label')
   const menu = $('group-select-menu')
@@ -1248,10 +1315,11 @@ function renderGroupSelect() {
   label.textContent = state.activeGroup
   $('group-select-btn')?.setAttribute('aria-label', t('groups.currentLabel', { group: state.activeGroup }))
   menu.innerHTML = state.groups.map(g =>
-    `<button type="button" class="group-option ${g === state.activeGroup ? 'current' : ''}" data-group-option="${esc(g)}">${esc(g)}${g === state.activeGroup ? ' ✓' : ''}</button>`).join('')
+    `<button type="button" class="group-option ${g === state.activeGroup ? 'current' : ''}" data-group-option="${esc(g)}">${esc(g)}${g === state.activeGroup ? ' ✓' : ''}<small>${groupSummary(g, groupServers(g))}</small></button>`).join('')
   menu.querySelectorAll('[data-group-option]').forEach(b =>
     b.addEventListener('click', () => {
       closeGroupMenu()
+      $('group-select-btn').focus()
       if (b.dataset.groupOption !== state.activeGroup) switchGroup(b.dataset.groupOption)
     }))
 }
@@ -1259,12 +1327,15 @@ function renderGroupSelect() {
 function toggleGroupMenu() {
   const menu = $('group-select-menu')
   if (!menu) return
-  menu.classList.toggle('hidden')
+  const closed = menu.classList.toggle('hidden')
+  $('group-select-btn').setAttribute('aria-expanded', String(!closed))
+  if (!closed) menu.querySelector('.current')?.focus()
 }
 
 function closeGroupMenu() {
   const menu = $('group-select-menu')
   if (menu) menu.classList.add('hidden')
+  $('group-select-btn')?.setAttribute('aria-expanded', 'false')
 }
 
 let groupDrawerReturnFocus = null
@@ -1305,23 +1376,42 @@ async function updateGroupDrawerRoute() {
   }
 }
 
+function personalHostScope(host,token) {
+  return 'sessionsCacheV2:recent:' + cacheKeyFor('personal',[host,token])
+}
+function personalComputers() {
+  return globalThis.DshDeviceHub?.hosts(state,personalHostScope) || []
+}
+
 function renderGroupDrawer() {
   const trigger = $('group-drawer-trigger')
   const brandGroup = $('brand-group-name')
   const list = $('group-drawer-list')
-  if (brandGroup) brandGroup.textContent = state.activeGroup
-  if (trigger) trigger.setAttribute('aria-label', t('groups.drawerOpenFor', { group: state.activeGroup }))
+  const hosts = personalComputers()
+  const name = hosts.find(h => h.active)?.name || t(state.token ? 'groups.drawerLegacy' : 'groups.drawerNoComputer')
+  if (brandGroup) brandGroup.textContent = name
+  if (trigger) trigger.setAttribute('aria-label', t('groups.drawerOpenFor', { group: name }))
   if (!list || $('group-drawer-groups-panel').hidden || !groupDrawerOpen()) return
   void updateGroupDrawerRoute()
-  list.innerHTML = state.groups.map(group => {
-    const servers = groupServers(group)
-    const selected = group === state.activeGroup
-    return `<button type="button" class="group-drawer-option ${selected ? 'current' : ''}" data-quick-group="${esc(group)}" ${selected ? 'aria-current="true"' : ''}>
+  list.innerHTML = hosts.map(host => {
+    const selected = host.active
+    return `<button type="button" class="group-drawer-option ${selected ? 'current' : ''}" data-quick-host="${esc(host.key)}" ${selected ? 'aria-current="true"' : ''}>
       <span class="group-drawer-option-mark" aria-hidden="true"></span>
-      <span class="group-drawer-option-copy"><span class="group-drawer-option-name">${esc(group)}</span><span class="group-drawer-option-meta">${t('groups.serverCount', { count: servers.length })}</span></span>
+      <span class="group-drawer-option-copy"><span class="group-drawer-option-name">${esc(host.name)}</span><span class="group-drawer-option-meta">${esc(DshDeviceHub.routeSummary(host,state))}</span></span>
       <span class="group-drawer-option-check" aria-hidden="true">${selected ? '✓' : ''}</span>
     </button>`
   }).join('')
+}
+
+function openAdvancedConnections() {
+  showView('view-settings')
+  showSettingsPage('servers')
+  const addresses = $('workflow-settings-servers-local')
+  if (addresses) {
+    addresses.open = true
+    addresses.querySelector('summary')?.focus({ preventScroll: true })
+    addresses.scrollIntoView({ block: 'start' })
+  }
 }
 
 function renderGroupDrawerSessions() {
@@ -1611,22 +1701,32 @@ function renderServers() {
   if (!box) return
   renderGroupSelect()
   renderGroupDrawer()
+  $('host-add-target').textContent = t('groups.target', { group: state.activeGroup })
+  const draft = $('host-new-token')
+  const needToken = !activeServers().some(serverToken) &&
+    (state.servers.length > 0 || !!state.server || state.activeGroup !== '默认')
+  if (draft.dataset.group && draft.dataset.group !== state.activeGroup) {
+    draft.value = ''
+    $('server-input').value = ''
+  }
+  draft.dataset.group = state.activeGroup
+  draft.classList.toggle('hidden', !needToken)
+  if (!needToken) draft.value = ''
   const groupsHtml = state.groups.map(g => {
     const list = groupServers(g)
     const auto = state.autoSelect[g] !== false
-    const activeManual = state.groupActive[g] || ''
     const tokens = new Set(list.map(serverToken).filter(Boolean))
     const mixedToken = tokens.size > 1
     return `<div class="srv-group" data-group="${esc(g)}">
       <div class="srv-group-head">
-        <button class="srv-group-name" data-group-name="${esc(g)}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${list.length}</span></button>
+        <button class="srv-group-name" data-group-name="${esc(g)}" aria-current="${g === state.activeGroup}"><span class="srv-group-label">${g === state.activeGroup ? '▾' : '▸'} ${esc(g)}</span><span class="srv-group-count">${groupSummary(g, list)}</span></button>
         ${mixedToken ? `<button class="srv-group-sync mini-btn" data-sync-group="${esc(g)}" title="${I18N.lang === 'en' ? 'This group has mixed tokens; use the current connection token for all addresses' : '本组地址令牌不一致，点击用当前连接令牌统一'}">${I18N.lang === 'en' ? 'Sync token' : '统一令牌'}</button>` : ''}
-        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" title="${t('groups.speedTest')}">⚡</button>
+        <button class="srv-group-speed mini-btn" data-speed-group="${esc(g)}" ${list.length ? '' : 'disabled'} aria-label="${esc(g)} · ${t('groups.speedTest')}" title="${t('groups.speedTest')}">⚡</button>
         <label class="switch small" title="${t('groups.autoSelect')}">
-          <input type="checkbox" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
+          <input type="checkbox" aria-label="${esc(g)} · ${t('groups.autoSelect')}" data-auto-group="${esc(g)}" ${auto ? 'checked' : ''}>
           <span class="slider"></span>
         </label>
-        ${g !== '默认' ? `<button class="srv-group-del" data-del-group="${esc(g)}" title="${t('groups.delete')}">✕</button>` : ''}
+        ${g !== '默认' ? `<button class="srv-group-del" data-del-group="${esc(g)}" aria-label="${esc(g)} · ${t('groups.delete')}" title="${t('groups.delete')}">✕</button>` : ''}
       </div>
       <div class="srv-group-body ${g === state.activeGroup ? '' : 'hidden'}">
         ${list.map(s => {
@@ -1638,9 +1738,8 @@ function renderServers() {
           else if (Number.isFinite(ms)) badge = `<span class="server-badge ${active ? 'good' : ''}">${ms}ms${active ? t('servers.current') : ''}</span>`
           else if (ms !== undefined) badge = '<span class="server-badge bad">' + t('servers.unreachable') + '</span>'
           else if (active) badge = `<span class="server-badge good">${t('servers.currentOnly')}</span>`
-          const activeInGroup = auto ? active : s.id === activeManual
-          return `<div class="server-row ${activeInGroup ? 'active' : ''}" data-use-server="${esc(s.id)}">
-            <span class="server-main"><span class="server-note" title="${esc(serverTitle(s))}">${esc(serverTitle(s))}</span>${s.note ? `<span class="server-url">${esc(s.url)}</span>` : ''}</span>${badge}
+          return `<div class="server-row ${active ? 'active' : ''}" data-use-server="${esc(s.id)}">
+            <span class="server-main"><span class="server-note" title="${esc(serverTitle(s))}" role="button" tabindex="0">${esc(serverTitle(s))}</span>${s.note ? `<span class="server-url">${esc(displayServerUrl(s.url))}</span>` : ''}</span>${badge}
             <button class="server-edit" data-edit-server="${esc(s.id)}" title="${t('servers.edit')}" aria-label="${t('servers.edit')}">✎</button>
             <button class="server-del" data-del-server="${esc(s.id)}" aria-label="${t('servers.delete')}">✕</button>
           </div>`
@@ -1649,16 +1748,30 @@ function renderServers() {
     </div>`
   }).join('')
 
-  box.innerHTML = state.servers.length
-    ? groupsHtml
-    : '<div class="server-empty">' + t('servers.empty') + '</div>'
-
+  const focused = document.activeElement
+  const restore = box.contains(focused) && focused.dataset
+  const focusedAddress = focused?.closest('[data-use-server]')?.dataset.useServer
+  box.innerHTML = groupsHtml
+  filterHostGroups()
+  if (focusedAddress) {
+    const row = Array.from(box.querySelectorAll('[data-use-server]')).find(el => el.dataset.useServer === focusedAddress)
+    row?.querySelector('.server-note')?.focus()
+  } else if (restore) {
+    for (const key of ['groupName', 'autoGroup', 'speedGroup']) {
+      if (restore[key]) Array.from(box.querySelectorAll('button,input')).find(el => el.dataset[key] === restore[key])?.focus()
+    }
+  }
+  box.querySelectorAll('.server-note').forEach(main => main.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    e.preventDefault()
+    main.click()
+  }))
   box.querySelectorAll('[data-group-name]').forEach(b => {
     b.title = t('groups.switchHint')
     b.addEventListener('click', () => switchGroup(b.dataset.groupName))
     b.addEventListener('dblclick', () => renameGroup(b.dataset.groupName))
   })
-  box.querySelectorAll('[data-speed-group]').forEach(b => b.addEventListener('click', () => { state.activeGroup = b.dataset.speedGroup; saveServers(); selectFastestServer({ silent: false }) }))
+  box.querySelectorAll('[data-speed-group]').forEach(b => b.addEventListener('click', () => { state.activeGroup = b.dataset.speedGroup; saveServers(); renderServers(); selectFastestServer({ silent: false }) }))
   box.querySelectorAll('[data-sync-group]').forEach(b => b.addEventListener('click', () => {
     const group = b.dataset.syncGroup
     const token = normalizedServerToken(state.token)
@@ -1677,7 +1790,8 @@ function renderServers() {
     const g = e.target.dataset.autoGroup
     state.autoSelect[g] = e.target.checked
     saveServers()
-    if (g === state.activeGroup) selectFastestServer({ silent: false })
+    renderServers()
+    if (g === state.activeGroup && activeServers().length) selectFastestServer({ silent: false })
     toast(t(e.target.checked ? 'groups.autoOn' : 'groups.autoOff', { group: g }), 'ok')
   }))
   box.querySelectorAll('[data-del-group]').forEach(b => b.addEventListener('click', () => deleteGroup(b.dataset.delGroup)))
@@ -1697,7 +1811,7 @@ function renderServers() {
     // 手动模式: 点击条目 = 选中该服务器连接
     state.groupActive[group] = id
     state.activeGroup = group
-    if (state.server !== s.url) resetFsForServer()
+    if (state.server !== s.url || state.token !== serverToken(s)) resetFsForServer()
     state.server = s.url
     state.token = serverToken(s)
     LS.set('token', state.token)
@@ -1708,12 +1822,12 @@ function renderServers() {
     if (state.token) { openStreams(); refreshAll() }
   }))
 
-  const cur = currentServerEntry()
-  const curNote = cur ? (cur.note || cur.url) : ''
-  const curGroup = cur ? cur.group : state.activeGroup
+  const cur = state.servers.find(s => s.url === state.server && serverToken(s) === state.token)
+  const curNote = cur ? serverTitle(cur) : displayServerUrl(state.server)
+  const curGroup = cur?.group
   const curMs = cur ? state.serverLatency[serverKey(cur)] : undefined
   $('server-desc').textContent = state.server
-    ? t('servers.currentDescGroup', { group: curGroup, url: curNote }) + (Number.isFinite(curMs) ? ' · ' + curMs + 'ms' : '')
+    ? !cur ? t('servers.currentDesc', { url: curNote }) : t('servers.currentDescGroup', { group: curGroup, url: curNote }) + (Number.isFinite(curMs) ? ' · ' + curMs + 'ms' : '')
     : (CAP?.isNativePlatform?.() ? t('servers.notSet') : t('servers.defaultDesc'))
   updateConn()
 }
@@ -1735,15 +1849,20 @@ async function addServer() {
       ? 'This group has mixed tokens. Unify them before adding another address.'
       : '本组地址令牌不一致，请先点击「统一令牌」再添加地址。', 'err')
   }
-  const token = tokens.size === 1 ? [...tokens][0] : normalizedServerToken(state.token)
+  // A new group must never inherit a different host's credential.
+  const draft = $('host-new-token')
+  const initial = !state.servers.length && !state.server && group === '默认'
+  const token = tokens.size ? [...tokens][0] : normalizedServerToken(initial ? state.token :
+    draft?.dataset?.group === group ? draft.value : '')
   if (state.servers.some(s => serverIdentity(s.url, serverToken(s)) === serverIdentity(raw, token))) return toast(t('servers.duplicate'))
   let note = prompt(t('servers.promptNote'), '') || ''
   state.servers.push({ id: newServerId(), url: raw, note: note.trim(), group, token })
   saveServers()
   if (input) input.value = ''
+  if (draft) draft.value = ''
   renderServers()
   toast(t('servers.added'), 'ok')
-  if (state.token) selectFastestServer({ silent: false })
+  if (token) selectFastestServer({ silent: false })
 }
 
 function editServer(id) {
@@ -1770,6 +1889,10 @@ function editServer(id) {
   const previousToken = serverToken(s)
   if (s.url !== raw || serverToken(s) !== token) {
     delete s.pairing
+    delete s.treeHost
+    delete s.treeOwner
+    delete s.connectedTreeHost
+    delete s.computer
     delete s.relayOwner
     delete s.allowPlainRelay
     delete s.cacheRelayOrigin
@@ -1796,6 +1919,7 @@ function editServer(id) {
 function removeServer(id) {
   const s = state.servers.find(x => x.id === id)
   if (!s) return
+  globalThis.DshDeviceHub?.forget(s)
   const token = serverToken(s), peer = verifiedCachePeer(s.url, token)
   const scopes = [cacheKeyFor('history', [s.url, token])]
   if (peer && !state.servers.some(other => other.id !== id && serverToken(other) === token && verifiedCachePeer(other.url, token) === peer)) {
@@ -1833,7 +1957,7 @@ function switchGroup(name) {
   saveServers()
   renderServers()
   toast(t('groups.switched', { group: name }), 'ok')
-  selectFastestServer({ silent: false })
+  if (state.servers.some(s => s.group === name)) selectFastestServer({ silent: false })
 }
 
 function addGroup() {
@@ -1902,8 +2026,10 @@ function getConnectionMonitor() {
     healthUrl: (connection, probe) => String(connection.server || location.origin).replace(/\/+$/, '') + '/health?probe=' + probe,
     onHealth: (connection, health) => {
       const key = String(connection.server || location.origin).replace(/\/+$/, '')
+      if (!connection.valid()) return
       state.gatewayHealth[key] = health
-      if (health?.capabilities?.pairingAddresses && connection.valid()) schedulePairedRefresh()
+      if (health?.capabilities?.pairingAddresses) schedulePairedRefresh()
+      void maybeWarnVersionMismatch()
     },
     pollUrl: eventPollUrl, headers: connectionHeaders, changed: updateConn,
   })
@@ -2151,6 +2277,7 @@ function onResume() {
     bar.style.display = ''
   }
   window.scrollTo(0, 0)
+  if (!$('settings-page-notify')?.classList.contains('hidden')) applyBgConfigFromNative()
   void openPendingNavigation()
   recoverRealtime()
 }
@@ -2172,12 +2299,16 @@ function onMuxFrame(full) {
     if (f.sessionId === state.current) { applyReasoningBaseline(f.partialReasoning); scheduleReasoningRender() }
     return
   }
-  if (f.type === 'session/event') return onSessionEvent(f.sessionId, f.event, { replay: f.replay === true })
+  if (f.type === 'session/event') return onSessionEvent(f.sessionId, f.event, { remoteEventId: full.remoteEventId, replay: f.replay === true })
   if (f.type === 'session/subscribed') return
   if (f.type === 'approval/requested') {
     state.approvals = state.approvals.filter(a => a.approvalId !== f.approvalId)
-    state.approvals.push({ ...f, rpcId: full.rpcId })
+    const item = { ...f, rpcId: full.rpcId }
+    state.approvals.push(item)
     collectApprovalFrame(f)
+    if (item.callId && item.arguments == null) {
+      void window.DshApprovalRecords?.hydrate?.(item, state, captureConnection(), rpc, renderPending)
+    }
     notifyPendingRequest(full, t('notify.approvalTitle'), t('notify.approvalBody', { tool: f.toolName || t('tool.unknown') }))
     renderPending(); return
   }
@@ -2363,12 +2494,22 @@ function observeCompactionEvent(sessionId, event, meta = {}) {
   }
 }
 
+function forwardTaskEvent(sessionId, event, meta = {}) {
+  if (!window.NativeBackground?.handleTaskEvent) return
+  const frame = { remoteEventId: meta.remoteEventId, payload: { type: 'session/event', sessionId, event } }
+  try { window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify(frame), meta.replay === true) } catch {}
+}
+
 function onSessionEvent(sessionId, event, meta = {}) {
   if (!event) return
   if (state.current === sessionId) state.composerFiles?.observe?.([event])
+  if (event?.type === 'tool/call' && window.DshApprovalRecords?.observeCall?.(state.approvals, sessionId, event)) renderPending()
   if (typeof planReviewController !== 'undefined') planReviewController?.handleEvent?.(sessionId, event)
   if (typeof turnDiffController !== 'undefined') turnDiffController?.handleEvent?.(sessionId, event)
-  if (['agent/status', 'agent/error', 'turn/start', 'turn/end', 'goal/completed'].includes(event.type) && typeof window !== 'undefined' && window.NativeBackground?.handleTaskEvent) window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify({ payload: { sessionId, event } }), meta.replay === true)
+  if (['agent/status', 'agent/error', 'turn/start', 'turn/end', 'goal/completed',
+       'tool/call', 'tool/result', 'deliverables/presented', 'workspace/changes'].includes(event.type)) {
+    forwardTaskEvent(sessionId, event, meta)
+  }
   const s = state.byId.get(sessionId)
   observeCompactionEvent(sessionId, event, meta)
   if (event.type === 'turn/start' || event.type === 'turn/end') {
@@ -2418,7 +2559,8 @@ async function refreshSessions() {
   const connection = captureConnection(), request = ++sessionsRequest
   const v = await safeRpc('session.list', {}, t('err.sessionList'))
   if (!connection.valid() || request !== sessionsRequest) return
-  if (!v) {
+  if (!v || !Array.isArray(v.items)) {
+    globalThis.DshDeviceHub?.sessions(false)
     // 网关不可达: 用上次成功的会话列表兜底, 用户仍能打开历史缓存
     if (!state.sessions.length) {
       const cached = readCachedSessions()
@@ -2441,10 +2583,12 @@ async function refreshSessions() {
   }
   applyPendingProjections()
   writeSessionCache(state.sessions)
+  globalThis.DshDeviceHub?.sessions(true)
   if(typeof window!=='undefined')window.DshDoctorEntry?.consumeSessionLink(openSession,state.byId)
   renderSessions()
   refreshWorkbench()
   if (typeof sessionManager !== 'undefined') sessionManager?.hydrate?.()
+  return true
 }
 
 function removeLocalSessionRecord(sessionId) {
@@ -2837,6 +2981,7 @@ async function refreshWorkbench({ discover = false } = {}) {
     const value = await workspaceRead
     if (!valid()) return
     if (value) state.wbProjects = Array.isArray(value.items) ? value.items : []
+    if (value) globalThis.DshDeviceHub?.workspacesReady()
     if (value) state.wbArchived = Array.isArray(value.archivedSessionIds) ? value.archivedSessionIds : []
     if (value) state.wbPinned = Array.isArray(value.pinnedSessionIds) ? value.pinnedSessionIds : []
   } catch {
@@ -3008,6 +3153,7 @@ function scheduleListRender() {
 }
 
 function renderSessions() {
+  globalThis.DshDeviceHub?.capture()
   const list = $('session-list')
   const allItems = sortedSessions()
   const archivedSet = new Set(state.wbArchived || [])
@@ -3167,6 +3313,7 @@ function prefetchSessionHistory(id) {
 }
 
 async function openSession(id) {
+  globalThis.DshDeviceHub?.opened(id)
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
   if (state.current && state.current !== id) {
     if (typeof stashComposerDraft === 'function') stashComposerDraft(state.current)
@@ -3534,6 +3681,7 @@ function clearSessionCache(scope = historyCacheScope()) {
   try { LS.del(scope + ':sessions') } catch {}
 }
 function clearAllSessionCaches() {
+  globalThis.DshDeviceHub?.clear()
   if (globalThis.DshSessionCache?.clearAll) return globalThis.DshSessionCache.clearAll()
   try {
     const storage = globalThis.localStorage
@@ -3721,6 +3869,7 @@ function scheduleHistoryRender(delay = 80) {
 function insertLiveEvent(event) {
   const h = state.history
   const approvalChanged = collectApprovalEvent(state.current, event)
+  if (approvalChanged && event?.type === 'approval/decided') scheduleHistoryRender()
   if (approvalChanged) renderApprovalRecords()
   const reasoningChanged = applyReasoningStreamEvent(event)
   if (event?.type === 'assistant/chunk' || event?.type === 'reasoning-chunks') {
@@ -3758,6 +3907,7 @@ function bindTurnResultActions() {
     copy: copyText, notice: toast,
   })
   window.DshTurnResults.bind($('history'), {
+    chooseWorkspace: () => newSession(),
     capture: () => {
       const connection = captureConnection(), sessionId = state.current, history = state.history
       return { sessionId, entries: history.visible, key: JSON.stringify([connection.server, connection.token]), canFork: canForkTurnResult(),
@@ -3802,14 +3952,17 @@ function renderHistory(reset=false,mode='auto') {
     suppressBlockTools: state.history.suppressBlockTools,
     showTools: LS.get('showTools', '1') !== '0',
   })
+  if (window.DshApprovalRecords?.decorate) prepared = window.DshApprovalRecords.decorate(prepared, state.approvalRecords, state.current)
   if (window.DshTurnResults) {
-    prepared = window.DshTurnResults.decorate(prepared, state.history.visible, { sessionId: state.current, canFork: canForkTurnResult() })
+    prepared = window.DshTurnResults.decorate(prepared, state.history.visible, { showTools: LS.get('showTools', '1') !== '0', sessionId: state.current, canFork: canForkTurnResult() })
     bindTurnResultActions()
   }
   if (typeof turnDiffController !== 'undefined' && turnDiffController) {
     turnDiffController.setLayout('mobile')
     turnDiffController.setSession(state.current)
-    if (typeof turnDiffHtmlFor === 'function') prepared = prepared.map(entry => ({ ...entry, view: { ...entry.view, turnDiffHtml: turnDiffHtmlFor(entry) } }))
+    const turnDiffHtmlFor = window.DshTurnDiff.transcript(turnDiffController.view())
+    prepared = prepared.map(entry => entry.event?.type === 'turn/end'
+      ? { ...entry, view: { ...entry.view, turnFiles: turnDiffHtmlFor(entry) } } : entry)
   }
   if (activity?.withContinuation && activeGatewayCapability('sessionContinuation') === true) {
     const sessionId = state.current, history = state.history, connection = captureConnection()
@@ -3834,6 +3987,7 @@ function renderHistory(reset=false,mode='auto') {
   const recordedError = state.history.visible.some(entry => window.DshActivity?.failure?.(entry.event)?.message === hostError)
   const runtimeHtml = hostError && !recordedError ? window.DshActivity?.failureHtml?.(hostError) || '' : ''
   getConversationView().set(prepared,{reset,follow:mode==='bottom',live:(groupLive?'':partialReasoningHtml())+runtimeHtml,hasMore:state.history.hasMore,loading:state.history.loading,emptyLabel:t('history.empty')})
+  if (state.history.notificationFocus) resumeNotificationFocus(state.history)
   window.DshImagePreview?.hydrate?.($('history'))
   if (typeof refreshPlanReview === 'function') refreshPlanReview()
 }
@@ -3895,7 +4049,7 @@ const INTERESTING_EVENTS = new Set([
   'turn/start', 'turn/end',
   'user/message', 'assistant/message', 'assistant/attempt',
   'tool/call', 'tool/result', 'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
-  'agent/status',
+  'agent/status', 'agent/error',
   'checkpoint/created', 'compaction/complete', 'compaction/summary',
   'goal/created', 'goal/updated', 'goal/completed', 'goal/cleared',
   'todo/updated', 'plan/updated',
@@ -3916,30 +4070,25 @@ function isHumanUserMessage(event) {
 function shouldShowEvent(type, event) {
   if (!INTERESTING_EVENTS.has(type)) return false
   if (type === 'user/message' && !isHumanUserMessage(event)) {
-    const data = event?.data || {}
-    const blocks = data.message?.content || data.content || []
-    return systemReminderText(blocks).length > 0
+    return window.DshActivity.reminderTexts(event?.data || {}).length > 0
   }
   return true
 }
-function systemReminderText(blocks) {
-  if (!Array.isArray(blocks)) return ''
-  return blocks
-    .filter(b => b && typeof b === 'object' && b.type === 'text' && String(b.text ?? '').trimStart().startsWith('<system-reminder>'))
-    .map(b => String(b.text ?? ''))
-    .join('\n')
-}
 function eventHtml(entry, ctx = {}) {
+  if (entry.view?.reminders) return window.DshActivity.remindersHtml(entry.view.reminders)
   if (entry.view?.failureGroup) return window.DshActivity.failureGroupHtml(entry.view.failureGroup, item => eventHtml(item, ctx))
   const seq = entry.seq
   const ev = entry.event || {}
   const data = ev.data || {}
   const type = ev.type || 'event'
   const failure = window.DshActivity?.failureHtml?.(window.DshActivity.failure(ev), false, entry.view?.continuation) || ''
-  if (entry.view?.turnResult) return failure + window.DshTurnResults.html(entry.view.turnResult)
+  if (type === 'turn/end') {
+    const review = window.DshTurnResults?.reviewHtml?.(entry) || ''
+    return failure + review + (entry.view?.turnResult ? window.DshTurnResults.html(entry.view.turnResult) : '')
+  }
   // Successful boundaries stay quiet; failed turns keep their durable explanation.
   if (type === 'turn/start') return failure
-  if (type === 'turn/end') return failure + (entry.view?.turnDiffHtml || '')
+  if (type === 'agent/error') return '' // anchor only, the host or turn/end owns the error text
   if (type === 'deliverables/presented' || type === 'workspace/changes') return ''
   if (type === 'assistant/attempt') return window.DshActivity?.attemptHtml?.(ev) || ''
   if (entry.view?.activityTurn) return window.DshActivity.turnHtml(entry.view.activityTurn)
@@ -3952,18 +4101,12 @@ function eventHtml(entry, ctx = {}) {
     const msg = data.message || {}
     const role = data.role || msg.role || (type.startsWith('user') ? 'user' : 'assistant')
     const blocks = msg.content || data.content || []
-    const sysText = type === 'user/message' ? systemReminderText(blocks) : ''
-    if (sysText) {
-      inner = `<details class="event event-detail" data-seq="${seq}"><summary>${esc(t('event.systemReminder'))}</summary><pre>${esc(truncate(sysText, 4000))}</pre></details>`
-    } else if (type === 'user/message' && !isHumanUserMessage(ev)) {
-      return ''
-    } else {
-      const body = blocks.map((block,index)=>blockHtml(block,index,{...data,seq,suppressBlockTools:state.history.suppressBlockTools})).join('')
-      // Inline tool blocks duplicate the separated tool events; when those events exist the
-      // calls live in the activity group, so an assistant message with nothing else disappears.
-      if (!body) return ''
-      inner = `<div class="msg ${esc(role)}" data-seq="${seq}"><div class="role">${esc(role === 'user' ? t('role.me') : t('role.dsh'))}</div>${body}</div>`
-    }
+    if (type === 'user/message' && !isHumanUserMessage(ev)) return ''
+    const body = blocks.map((block,index)=>blockHtml(block,index,{...data,seq,suppressBlockTools:state.history.suppressBlockTools})).join('')
+    // Inline tool blocks duplicate the separated tool events; when those events exist the
+    // calls live in the activity group, so an assistant message with nothing else disappears.
+    if (!body) return ''
+    inner = `<div class="msg ${esc(role)}" data-seq="${seq}"><div class="role">${esc(role === 'user' ? t('role.me') : t('role.dsh'))}</div>${body}</div>`
   } else if (type === 'tool/call') {
     const name = data.name || data.toolName || t('tool.default')
     const step = (data.turn != null ? ` · turn ${data.turn}` : '') + (data.step != null ? `.${data.step}` : '')
@@ -4431,7 +4574,6 @@ let workspaceAdminMount = null
 let planReviewController = null
 let planReviewHost = null
 let turnDiffController = null
-let turnDiffRoot = null
 const composerSendFeedback = new Map()
 const steeringInFlight = new Set()
 function composerContext() { return `${connectionGeneration}\0${state.current}` }
@@ -4566,7 +4708,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue', files =
   if ((!clean && !images.length && !files.length) || !state.current || composerSending) return false
   const sessionId = state.current
   const context = composerContext()
-  const onboardingContext = window.DshOnboarding ? { connection: connectionGeneration, session: sessionId } : null
+
   const mode = requestedMode === 'steer' && (window.DshWorkflow?.isMounted() || steerSendingEnabled()) && composerIsBusy() ? 'steer' : 'queue'
   if (mode === 'steer' && clean.startsWith('/')) {
     setComposerSendFeedback(context, 'send.steerSlash', 'error')
@@ -4604,7 +4746,7 @@ async function sendSessionContent(text, images, requestedMode = 'queue', files =
     if (v?.accepted) {
       state.sessionActivity.add(sessionId)
       // Optional teaching UI must never turn a confirmed send into a failure.
-      if (!clean.startsWith('/')) { try { window.DshOnboarding?.record('message-accepted', onboardingContext) } catch {} }
+
       if (composerContext() === context) {
         setSessionRecovery('ready')
         noteSessionTurnTime(sessionId, Date.now())
@@ -5022,17 +5164,6 @@ function turnDiffEnabled() {
   return LS.get('turnDiffEnabled', '0') === '1'
 }
 
-function turnDiffHtmlFor(entry) {
-  if (!turnDiffController || !turnDiffController.isEnabled()) return ''
-  if (entry?.event?.type !== 'turn/end') return ''
-  const turnNumber = Number(entry.event?.data?.turn)
-  if (!Number.isSafeInteger(turnNumber) || turnNumber < 1) return ''
-  const full = turnDiffController.view()
-  const turns = full.turns.filter(turn => turn.turn === turnNumber)
-  if (!turns.length) return ''
-  return `<div class="dr-diff-turn-slot" data-turn="${turnNumber}">${window.DshTurnDiff.viewHtml({ ...full, turns })}</div>`
-}
-
 async function fetchHostChangesJson(path, query) {
   const url = new URL(apiUrl(path), location.href)
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value))
@@ -5045,36 +5176,6 @@ async function fetchHostChangesJson(path, query) {
   let data = null
   try { data = await res.json() } catch {}
   return { ok: res.ok, status: res.status, data }
-}
-
-let turnDiffActionsBound = false
-function bindTurnDiffActions() {
-  if (turnDiffActionsBound || !turnDiffController) return
-  const container = $('history')
-  if (!container) return
-  turnDiffActionsBound = true
-  container.addEventListener('click', event => {
-    const button = event.target?.closest?.('[data-dr-diff-action]')
-    if (!button || button.disabled) return
-    const action = button.dataset?.drDiffAction || ''
-    const turn = Number(button.dataset?.drDiffTurn)
-    const index = Number(button.dataset?.drDiffFile)
-    const delivery = Number(button.dataset?.drDiffDelivery)
-    const run = {
-      toggle: () => turnDiffController.toggleTurn(turn),
-      file: () => turnDiffController.selectFile(turn, index),
-      delivery: () => { turnDiffController.openDelivery(turn, delivery); return true },
-      'retry-summary': () => turnDiffController.retrySummary(turn),
-      'retry-diff': () => turnDiffController.retryDiff(turn, index),
-    }[action]
-    if (!run) return
-    const finish = () => { if (state.current) renderHistory(false, 'keep') }
-    try {
-      const result = run()
-      if (result && typeof result.then === 'function') result.then(finish, finish)
-      else finish()
-    } catch { finish() }
-  })
 }
 
 function initReviewFeatures() {
@@ -5103,25 +5204,25 @@ function initReviewFeatures() {
     }
   }
   if (window.DshTurnDiff && !turnDiffController) {
-    turnDiffRoot = document.createElement('div')
-    turnDiffRoot.hidden = true
     turnDiffController = window.DshTurnDiff.create({
       state: {
         sessionId: () => state.current,
         entries: sessionId => state.current === sessionId ? state.history.visible : [],
       },
       fetchJson: fetchHostChangesJson,
-      dom: { root: turnDiffRoot },
+      onSummary: ({ sessionId, seq, turn, total }) => {
+        if (sessionId === state.current) forwardTaskEvent(sessionId, { type: 'workspace/changes', seq, data: { turn, total, summaryUpdate: true } })
+      },
       layout: 'mobile',
       enabled: turnDiffEnabled,
-      onOpenFile: ({ path }) => {
-        const name = String(path || '').split(/[\\/]/).pop() || ''
-        if (path && name) openFsPreview(path, name)
-      },
+      chatFiles: true,
       notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
     })
     turnDiffController.setEnabled(turnDiffEnabled())
-    bindTurnDiffActions()
+    window.DshTurnDiff.bind($('history'), turnDiffController, () => {
+      const toggle = $('opt-turn-diff')
+      if (toggle && !toggle.checked) toggle.click()
+    })
   }
   initTurnDiffSetting()
 }
@@ -5592,8 +5693,7 @@ function renderOverview() {
   $('overview-attention-list').innerHTML = pending.length ? pending.map(({ kind, item }) => {
     const title = sessionLabelOf(state.byId.get(item.sessionId))
     if (kind === 'approval') return `<div class="overview-attention-item" data-overview-approval="${esc(item.approvalId)}">
-      <span class="overview-item-mark">⌁</span><span class="overview-item-copy"><span class="overview-item-title">${esc(item.toolName || t('tool.default'))}</span><span class="overview-item-desc">${esc(approvalDetail(item))} · ${esc(title)}</span></span>
-      <span class="overview-item-actions"><button type="button" class="mini-btn" data-overview-approve="1">${t('pending.allow')}</button><button type="button" class="mini-btn" data-overview-approve="0">${t('pending.reject')}</button></span>
+      ${approvalCard(item, 'overview')}
     </div>`
     return `<button type="button" class="overview-attention-item question" data-overview-question="${esc(item.rpcId)}">
       <span class="overview-item-mark">?</span><span class="overview-item-copy"><span class="overview-item-title">${esc(item.questions?.[0]?.question || t('notify.questionTitle'))}</span><span class="overview-item-desc">${esc(title)}</span></span><span class="overview-item-arrow">›</span>
@@ -5683,6 +5783,7 @@ function collectApprovalEvent(sessionId, event) {
 function collectApprovalFrame(frame) {
   ensureApprovalRecords()
   if (!window.DshApprovalRecords?.fromFrame(state.approvalRecords, frame)) return false
+  if (frame.type === 'approval/resolved' && state.current && (!frame.sessionId || frame.sessionId === state.current)) scheduleHistoryRender()
   saveApprovalRecords()
   renderApprovalRecords()
   return true
@@ -5701,6 +5802,7 @@ function renderApprovalRecords() {
 }
 
 function renderPending() {
+  globalThis.DshDeviceHub?.capture()
   globalThis.DshCua?.sync()
   const list = $('pending-list')
   const items = [
@@ -5711,13 +5813,7 @@ function renderPending() {
   list.innerHTML = items.length ? items.map(it => {
     if (it.kind === 'approval') {
       const a = it.a
-      const title = titleOf(state.byId.get(a.sessionId))
-      return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">
-        <div class="pc-title">${esc(t('pending.approvalTitle', { tool: a.toolName || t('tool.default') }))}</div>
-        <div class="pc-desc">${esc(approvalDetail(a))}</div>
-        <div class="pc-session">${esc(title)}</div>
-        <div class="goal-actions"><button class="mini-btn" data-approve="1">${t('pending.allow')}</button><button class="mini-btn" data-approve="0">${t('pending.reject')}</button></div>
-      </div>`
+      return `<div class="pending-card approval" data-approval="${esc(a.approvalId)}">${approvalCard(a, 'pending')}</div>`
     }
     const q = it.q
     const title = titleOf(state.byId.get(q.sessionId))
@@ -5740,6 +5836,15 @@ function renderPending() {
   renderOverview()
 }
 
+function approvalCard(item, placement) {
+  const session = state.byId.get(item.sessionId)
+  const server = currentServerEntry()
+  return window.DshSessionDeck.approvalHtml(item, approvalDetail(item), {
+    placement, server: state.server || location.origin,
+    note: server && serverToken(server) === state.token ? server.note : '',
+    workspace: session?.cwd, session: session ? sessionLabelOf(session) : item.sessionId,
+  })
+}
 function approvalDetail(a) {
   const lines = []
   if (a?.reason) lines.push(window.DshApprovalRecords?.displayReason(a.reason) || String(a.reason))
@@ -5760,11 +5865,7 @@ function renderSessionPending() {
   box.classList.toggle('hidden', !sessionId || !items.length)
   if (!sessionId || !items.length) { box.innerHTML = ''; return }
   box.innerHTML = `<div class="session-pending-head"><span>${esc(t('overview.attention'))}</span><span>${esc(t('pending.count', { n: items.length }))}</span></div><div class="session-pending-list">${items.map(({ kind, item }) => {
-    if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, approvalDetail(item)) || `
-      <div class="pc-title">${esc(item.toolName || t('tool.default'))}</div>
-      <div class="pc-desc">${esc(approvalDetail(item))}</div>
-      <div class="goal-actions"><button type="button" class="mini-btn" data-session-approve="1">${t('pending.allow')}</button><button type="button" class="mini-btn" data-session-approve="0">${t('pending.reject')}</button></div>
-    `}</article>`
+    if (kind === 'approval') return `<article class="pending-card approval" data-session-approval="${esc(item.approvalId)}">${approvalCard(item, 'session')}</article>`
     return `<button type="button" class="pending-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
       <span class="question-card-head"><span class="pc-title">❓ ${esc(item.questions?.[0]?.header || t('notify.questionTitle'))}</span><span class="mini-btn">${t('pending.answer')}</span></span>
       <span class="question-summary">${esc(questionSummary(item))}</span>
@@ -5789,6 +5890,8 @@ async function approveApproval(id, allow) {
   state.approvals = state.approvals.filter(x => x.rpcId !== a.rpcId)
   renderPending()
   const restoreCard = () => {
+    // A new host owns a different request set, even when its approval IDs coincide.
+    if (approveApproval.inFlight !== inFlight) return
     if (!state.approvals.some(x => x.rpcId === a.rpcId)) state.approvals = [a, ...state.approvals]
     renderPending()
   }
@@ -6950,20 +7053,25 @@ async function maybeWarnVersionMismatch({ probe = false } = {}) {
   if (!CAP?.isNativePlatform?.() || !state.localVersion) return false
   const base = String(state.server || '').replace(/\/+$/, '')
   if (!base) return false
-  let health = state.gatewayHealth[base]
-  if (!health && probe) {
-    await pingServer(base)
-    health = state.gatewayHealth[base]
-  }
+  // Speed probes share the URL cache, even across credentials. Only the
+  // connection monitor owns a version for the current authenticated route.
+  const monitor = getConnectionMonitor()
+  const sample = monitor.current()
+  if (probe && !sample.health) await monitor.check()
+  if (!sample.connection.valid() || monitor.current() !== sample) return false
+  const health = sample.health
   const gatewayVersion = String(health?.version || '').trim()
+  if (!isComparableVersion(gatewayVersion) || !isComparableVersion(state.localVersion)) return false
   const mode = versionRelation(state.localVersion, gatewayVersion)
-  if (!mode) return false
-  const warningKey = `${mode}\u0000${state.localVersion}\u0000${gatewayVersion}`
-  if (state.warnedGatewayVersions.has(warningKey)) return false
+  const warningKey = `${base}\u0000${mode}\u0000${state.localVersion}\u0000${gatewayVersion}`
+  const seen = state.warnedGatewayVersions.has(warningKey)
+  if (state.versionWarningMode && state.versionWarningKey !== warningKey && (!mode || seen)) closeAppVersionWarning()
+  if (!mode || seen) return false
   const anotherModal = [...document.querySelectorAll('.modal')]
     .some(modal => modal.id !== 'modal-app-version-warning' && !modal.classList.contains('hidden'))
   if (anotherModal) return false
   state.warnedGatewayVersions.add(warningKey)
+  state.versionWarningKey = warningKey
   state.versionWarningMode = mode
   const gatewayBehind = mode === 'gateway-behind'
   $('app-version-current').textContent = 'v' + state.localVersion
@@ -6980,13 +7088,14 @@ async function maybeWarnVersionMismatch({ probe = false } = {}) {
   setText('app-version-warning-hint', gatewayBehind ? 'update.gatewayBehindHint' : 'update.gatewayAheadHint')
   setText('app-version-update', gatewayBehind ? 'update.gatewayBehindAction' : 'update.checkNow')
   $('modal-app-version-warning').classList.remove('hidden')
-  setTimeout(() => $('app-version-update')?.focus(), 50)
+  setTimeout(() => { if (state.versionWarningKey === warningKey) $('app-version-update')?.focus() }, 50)
   return true
 }
 
 function closeAppVersionWarning(checkNow = false) {
   const mode = state.versionWarningMode
   state.versionWarningMode = ''
+  state.versionWarningKey = ''
   $('modal-app-version-warning').classList.add('hidden')
   if (!checkNow) {
     scheduleStartupNotices(150)
@@ -7117,6 +7226,7 @@ function writeAnnouncementStorage(key, value) {
 }
 function resetAnnouncementStorage() {
   announcementDeferred.clear()
+  state.announcementDrafts = null
   for (const key of [ANNOUNCEMENTS_KEY, ANNOUNCEMENT_HISTORY_KEY, ANNOUNCEMENT_VOTES_KEY]) {
     LS.del(key)
     clearAnnouncementFallback(key)
@@ -7324,22 +7434,30 @@ function renderAnnouncementPoll(item) {
   panel.classList.toggle('hidden', !poll)
   if (!poll) return
   const vote = announcementVote(item)
+  const draft = state.announcementDrafts?.[announcementVoteKey(item.id, poll.id)]
+  const pending = !!draft && draft === state.announcementSubmitting
+  const unknown = !!draft?.requestId && !pending && !vote
+  const locked = !!vote || pending || unknown
   $('announcement-poll-question').textContent = poll.question
   const forms = window.DshAnnouncementForms
   $('announcement-poll-options').innerHTML = poll.legacy === false && forms
-    ? forms.render(poll, state.announcementDrafts?.[announcementVoteKey(item.id, poll.id)] || [], !!vote, I18N.lang === 'en')
+    ? forms.render(poll, draft?.answers || [], locked, I18N.lang === 'en')
     : poll.options.map(option => `
     <label class="announcement-poll-option">
-      <input type="radio" name="announcement-poll-option" value="${esc(option.id)}"${vote?.optionId === option.id ? ' checked' : ''}${vote ? ' disabled' : ''}>
+      <input type="radio" name="announcement-poll-option" value="${esc(option.id)}"${(vote?.optionId || draft?.optionId) === option.id ? ' checked' : ''}${locked ? ' disabled' : ''}>
       <span><strong>${esc(option.label)}</strong>${option.description ? `<small>${esc(option.description)}</small>` : ''}</span>
     </label>`).join('')
   const status = $('announcement-poll-status')
-  status.textContent = vote ? t('announcement.voteThanks', { option: vote.option.label }) : ''
-  status.classList.toggle('hidden', !vote)
+  const en = I18N.lang === 'en'
+  status.textContent = vote ? t('announcement.voteThanks', { option: vote.option.label })
+    : pending ? (en ? 'Submitting… Please wait.' : '正在提交，请稍候。')
+    : unknown ? (en ? 'Delivery unconfirmed. Your answers are kept on this page. No automatic retry.' : '提交结果待确认，答卷已在本页保留，不会自动重投。') : ''
+  status.classList.toggle('hidden', !status.textContent)
   const submit = $('announcement-poll-submit')
+  submit.textContent = unknown ? (en ? 'Retry same answers' : '重试原答卷') : t('announcement.voteSubmit')
   submit.classList.toggle('hidden', !!vote)
   submit.disabled = !!vote || !!state.announcementSubmitting
-  if (poll.legacy !== false) submit.disabled = !document.querySelector('input[name="announcement-poll-option"]:checked') || !!state.announcementSubmitting
+  if (poll.legacy !== false) submit.disabled ||= !document.querySelector('input[name="announcement-poll-option"]:checked')
 }
 function renderAnnouncementPagination() {
   const total = state.announcementItems.length
@@ -7385,80 +7503,101 @@ function showAnnouncementAt(index) {
   state.announcementIndex = Math.max(0, Math.min(index, state.announcementItems.length - 1))
   renderAnnouncementModal()
 }
+function saveAnnouncementDraft() {
+  const item = state.announcement
+  const poll = item?.poll
+  if (!poll || announcementVote(item)) return
+  const key = announcementVoteKey(item.id, poll.id)
+  const drafts = state.announcementDrafts ||= Object.create(null)
+  if (drafts[key]?.requestId) return
+  const draft = poll.legacy === false && window.DshAnnouncementForms
+    ? { answers: window.DshAnnouncementForms.read($('announcement-poll-options'), poll) }
+    : { optionId: document.querySelector('input[name="announcement-poll-option"]:checked')?.value || '' }
+  drafts[key] = draft
+  $('announcement-poll-submit').disabled = !!state.announcementSubmitting || (!draft.answers && !draft.optionId)
+}
 async function submitAnnouncementVote() {
   const item = state.announcement
   const poll = item?.poll
-  if (!poll || state.announcementSubmitting) return
+  if (!poll || state.announcementSubmitting || announcementVote(item)) return
+  const key = announcementVoteKey(item.id, poll.id)
+  saveAnnouncementDraft()
+  const draft = state.announcementDrafts[key]
   const forms = window.DshAnnouncementForms
-  const optionId = document.querySelector('input[name="announcement-poll-option"]:checked')?.value || ''
-  const option = poll.options.find(entry => entry.id === optionId)
-  const answer = poll.legacy === false && forms ? forms.validate(poll, { answers: forms.read($('announcement-poll-options'), poll) }) : option ? { optionId: option.id } : { error: 'answer required' }
+  const option = poll.options.find(entry => entry.id === draft.optionId)
+  const answer = poll.legacy === false && forms ? forms.validate(poll, draft)
+    : option ? { optionId: option.id } : { error: 'answer required' }
   if (answer.error) {
     const q = poll.questions?.find(row => row.id === answer.questionId)
     return toast((q ? q.question + '：' : '') + (I18N.lang === 'en' ? 'Check required answers and selection limits.' : '请检查必填内容、字数和选项数量。'), 'err')
   }
   const message = forms ? forms.encode(item.id, poll.id, answer) : `Poll ${poll.id}: ${option.id}`
   if (!message) return toast(I18N.lang === 'en' ? 'Answers are too long. Please shorten them.' : '回答总长度过长，请适当精简。', 'err')
-  const button = $('announcement-poll-submit')
-  const diagnostic=globalThis.DshDiagnostics?.start('announcement.vote',{announcementId:item.id,count:poll.questions?.length||1})
-  button.disabled = true
-  const connection = captureConnection(), valid = () => connection.valid() && state.announcement === item
-  state.announcementSubmitting = true
-  const payload = { type: 'poll', message, announcementId: item.id, pollId: poll.id, ...answer, appVersion: state.localVersion }
-  try {
-    const base = updateBase()
+  const retry = !!draft.requestId
+  if (retry && !window.confirm(I18N.lang === 'en'
+    ? 'Your previous vote may have arrived. Older servers may count retries twice. Retry these answers?'
+    : '上次答卷可能已经收到，旧版服务可能重复计票。仍要重试原答卷吗？')) return
+  const base = updateBase()
+  if (!base && poll.legacy === false) return toast(t('announcement.voteNetworkError'), 'err')
+  // Random per ballot. Reuse only on a user-confirmed retry of the locked answers.
+  draft.requestId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
+  const connection = captureConnection()
+  const valid = () => connection.valid() && state.announcementDrafts?.[key] === draft
+  const diagnostic = globalThis.DshDiagnostics?.start('announcement.vote', { announcementId: item.id, count: poll.questions?.length || 1 })
+  state.announcementSubmitting = draft
+  renderAnnouncementPoll(item)
+  const payload = { type: 'poll', message, announcementId: item.id, pollId: poll.id, ...answer, appVersion: state.localVersion, pollRequestId: draft.requestId }
+  const post = async signal => {
     let res = null
-    let data = {}
-    const signal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
+    // A gateway can refresh announcements twice (2 × 8 s), then forward for 30 s.
+    // Do not catch an uncertain POST here and fall through to the public collector.
     if (base) {
-      try {
-        res = await fetch(base + '/feedback', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: 'Bearer ' + state.token },
-          body: JSON.stringify(payload),
-          ...(signal ? { signal } : {})
-        })
-        data = await res.json().catch(() => ({}))
-      } catch {}
+      res = await fetch(base + '/feedback', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + state.token },
+        body: JSON.stringify(payload),
+        signal, redirect: 'error'
+      })
     }
-    // 仅旧单选投票保留公网兜底；含填写内容的表单只提交当前网关。
-    if ((!res || res.status === 401) && poll.legacy !== false && connection.valid()) {
-      const directSignal = typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(8000) : undefined
+    // Direct submission is limited to legacy single-choice votes with no
+    // gateway or an explicit pre-forward authorization rejection.
+    if ((!res || res.status === 401) && poll.legacy !== false && valid() && !signal?.aborted) {
       res = await fetch(DIRECT_POLL_FEEDBACK_URL, {
         method: 'POST',
         mode: 'cors',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
-        ...(directSignal ? { signal: directSignal } : {})
+        signal, redirect: 'error'
       })
-      data = await res.json().catch(() => ({}))
     }
-    if (!connection.valid()) { diagnostic?.end({phase:'skipped',reason:'unavailable'}); return }
-    if (res?.ok && data.ok) {
+    return { res, data: await res?.json().catch(() => null) }
+  }
+  try {
+    const { res, data } = await (globalThis.DshNetwork?.readWithDeadline
+      ? globalThis.DshNetwork.readWithDeadline(post, 60000)
+      : post(globalThis.AbortSignal?.timeout?.(60000)))
+    if (!valid()) { diagnostic?.end({phase:'skipped',reason:'unavailable'}); return }
+    if (res?.ok && data?.ok === true) {
+      delete state.announcementDrafts[key]
       storeAnnouncementVote(item.id, poll.id, answer.optionId || '')
       markAnnouncementSeen(item.id)
       diagnostic?.end({phase:'complete',httpStatus:res.status})
-      if (valid()) renderAnnouncementPoll(item)
       renderAnnouncementHistory()
       toast(poll.legacy === false ? (I18N.lang === 'en' ? 'Submitted successfully' : '已成功提交') : t('announcement.voteThanks', { option: option.label }), 'ok')
-    } else if (res?.status === 429) {
+    } else if (!data?.uncertain && [400, 401, 403, 404, 413, 429].includes(res?.status)) {
+      // A rejected retry cannot settle an earlier missing receipt.
+      if (!retry) delete draft.requestId
       diagnostic?.end({phase:'failed',httpStatus:res.status})
-      toast(t('announcement.voteAgainLater'), 'err')
-      button.disabled = false
+      toast(res.status === 429 ? t('announcement.voteAgainLater') : t('announcement.voteFailed', { msg: data?.error || res.status }), 'err')
     } else {
-      diagnostic?.end({phase:'failed',httpStatus:res?.status||0})
-      toast(t('announcement.voteFailed', { msg: data.error || res?.status || t('announcement.voteNetworkError') }), 'err')
-      button.disabled = false
+      diagnostic?.end({phase:'failed',httpStatus:res?.status || 0})
     }
   } catch (e) {
     diagnostic?.fail(e)
-    if (valid()) toast(t('announcement.voteFailed', { msg: e.message || t('announcement.voteNetworkError') }), 'err')
-    button.disabled = false
   } finally {
-    state.announcementSubmitting = false
-    if (connection.valid() && state.announcement?.poll) {
-      const active = state.announcement
-      button.disabled = !!announcementVote(active) || (active.poll.legacy !== false && !document.querySelector('input[name="announcement-poll-option"]:checked'))
+    if (state.announcementSubmitting === draft) {
+      state.announcementSubmitting = null
+      if (state.announcement?.poll) renderAnnouncementPoll(state.announcement)
     }
   }
 }
@@ -7493,8 +7632,10 @@ async function fetchAnnouncements() {
     storeAnnouncementHistory(normalized)
     renderAnnouncementBoard()
     const seen = readSeenAnnouncements()
+    // Decide after the response arrives. A pairing flow or notification may have opened meanwhile.
+    const deferOrdinary = $('first-pair')?.hidden === false || state.history?.fromNotification
     const items = normalized.filter(item => !seen[item.id])
-      .filter(item => item.force || !announcementDeferred.has(announcementDeferralKey(item)))
+      .filter(item => item.force || (!deferOrdinary && !announcementDeferred.has(announcementDeferralKey(item))))
       .sort((a, b) => b.publishedAt - a.publishedAt)
     // 新旧界面均提示未读公告；拉取期间新出现的版本提醒仍优先展示。
     if (!items.length || state.announcement || isAppVersionWarningOpen()) { diagnostic?.end({phase:'skipped',count:items.length,reason:state.announcement?'already-open':isAppVersionWarningOpen()?'version-warning':'already-read'}); return false }
@@ -7897,6 +8038,72 @@ function clearPendingNotification(payload) {
   window.NativeBackground?.handlePendingEvent?.(bgBase(), state.token || '', JSON.stringify({ payload }), false)
 }
 
+// Resuming Android can replace the first history read with a recovery read.
+// Keep just the location on this history, without storing the bridge payload.
+function resumeNotificationFocus(history) {
+  const pending = history.notificationFocus
+  if (!pending) return
+  if (history !== state.history || pending.sessionId !== state.current ||
+      !pending.valid() || Date.now() > pending.until) {
+    delete history.notificationFocus
+    return
+  }
+  if (!history.loaded && !history.visible.length) return
+  if (!history.loaded && !history.visible.some(row => row.seq === pending.eventSeq)) return
+  delete history.notificationFocus
+  focusTaskEvent(pending)
+}
+
+// A notification targets an exact event of the already selected host/session.
+// Delivery events may follow turn/end. Never guess the most recent turn.
+function focusTaskEvent({ sessionId, focus, eventSeq }) {
+  if (sessionId !== state.current || !Number.isSafeInteger(eventSeq) || eventSeq <= 0) return
+  const entries = state.history.visible
+  const index = entries.findIndex(entry => entry.seq === eventSeq)
+  const source = entries[index]?.event
+  const accepted = {
+    delivery: ['deliverables/presented'],
+    checks: ['tool/result', 'turn/end'],
+    failure: ['agent/error', 'tool/result', 'turn/end'],
+  }
+  if (!Object.hasOwn(accepted, focus) || !accepted[focus].includes(source?.type)) return
+  const turn = source.data?.turn
+  let end = source.type === 'turn/end' ? entries[index] : null
+  if (!end && Number.isSafeInteger(turn)) {
+    end = entries.find(row => row.event?.type === 'turn/end' && row.event.data?.turn === turn)
+  } else if (!end && source.type !== 'deliverables/presented') {
+    for (let i = index + 1; i < entries.length; i++) {
+      if (entries[i].event?.type === 'turn/start') break
+      if (entries[i].event?.type === 'turn/end') { end = entries[i]; break }
+    }
+  }
+  if (!end || !Number.isSafeInteger(end.seq)) return
+  const view = getConversationView()
+  const grouped = view.entries.find(row => row.view?.failureGroup?.items.some(item => item.seq === end.seq))
+  const row = view.reveal(grouped?.seq ?? end.seq)
+  if (!row) return
+  let target
+  if (focus === 'failure' && source.type !== 'tool/result') {
+    if (grouped) {
+      const disclosure = row.querySelector('details')
+      if (disclosure) { disclosure.open = true; window.DshActivity?.hydrate?.(disclosure) }
+      const errors = grouped.view.failureGroup.items.filter(item => window.DshActivity?.failure?.(item.event))
+      target = row.querySelectorAll('.chat-runtime-error')[errors.findIndex(item => item.seq === end.seq)]
+    } else target = row.querySelector('.chat-runtime-error')
+  } else {
+    const review = row.querySelector(`.turn-review[data-review-seq="${end.seq}"]`)
+    if (!review) return
+    const panel = focus === 'delivery' ? 'delivery' : 'checks'
+    const item = review.querySelector(`[data-check-seq="${eventSeq}"]`)
+    const button = review.querySelector(`[data-review-tab="${panel}"]`)
+    if (button && (!item || item.closest('[data-review-panel]')) && button.getAttribute('aria-expanded') !== 'true') button.click()
+    const previous = item?.closest('.review-previous')
+    if (previous) previous.open = true
+    target = item || button
+  }
+  target?.scrollIntoView({ block: 'center' })
+}
+
 let pendingNavigationBusy = false, pendingNavigationReady = false
 async function openPendingNavigation() {
   const bridge = window.NativeBackground
@@ -7925,15 +8132,29 @@ async function openPendingNavigation() {
       // A host switch or another session opened while awaiting must not surface
       // a request or feedback from the notification's stale context.
       if (!connection.valid() || state.current !== target.sessionId) return
+      // An ordinary startup notice must not cover a tapped notification.
+      // Retain unread status. The flag belongs to this open history only.
+      if (state.history) state.history.fromNotification = true
+      if (state.announcement && !state.announcementSubmitting && !state.announcementItems.some(item => item.force)) {
+        closeAnnouncement(false)
+      }
       const request = typeof target.request === 'string' ? target.request : ''
       const separator = request.indexOf(':')
       const kind = separator > 0 ? request.slice(0, separator) : ''
       const requestId = separator > 0 ? request.slice(separator + 1) : ''
       if (!request) {
-        // New task notifications and overlong request ids deliberately degrade to
-        // the session only; older notifications without a marker keep the legacy
-        // session-question behavior.
-        if (target.task === true || target.requestOverflow === true) return
+        // Old or incomplete task notices must not open an unrelated question.
+        if (target.requestOverflow === true) return
+        if (target.task === true) {
+          if (target.focus && Number.isSafeInteger(target.eventSeq) && state.history) {
+            state.history.notificationFocus = {
+              sessionId: target.sessionId, focus: target.focus, eventSeq: target.eventSeq,
+              valid: connection.valid, until: Date.now() + 30000,
+            }
+            resumeNotificationFocus(state.history)
+          }
+          return
+        }
         const question = state.questions.find(q => q.sessionId === target.sessionId)
         if (question) openQuestionModal(question)
       } else if (kind === 'question' && requestId) {
@@ -7946,6 +8167,7 @@ async function openPendingNavigation() {
         // Approvals expose their action card in the session; never substitute a
         // question when the approval request is already gone.
         if (!state.approvals.some(a => a.sessionId === target.sessionId && a.approvalId === requestId)) toast(t('notify.requestNotFound'))
+        else window.DshSessionDeck?.focusApproval?.(requestId)
       }
     } else {
       showView('view-activity')
@@ -7999,13 +8221,39 @@ function notify(title, body) {
   } catch {}
 }
 
+function offerNotificationCheck() {
+  const panel = $('notify-pair-check')
+  if (panel && window.NativeBackground?.testNotification) panel.hidden = false
+}
+
+function notificationFeedback(message, awaiting = false) {
+  $('notify-check-message').textContent = message
+  $('notify-check-seen').hidden = !awaiting
+  $('notify-check-feedback').classList.toggle('hidden', !message)
+}
+
 async function sendTestNotification() {
   if (window.NativeBackground?.testNotification) {
-    if (!await ensureNotify()) return toast(t('settings.notifyDenied'), 'err')
-    const kind = $('test-notify-kind')?.value || 'approval'
-    const sent = window.NativeBackground.testNotification(kind)
-    applyBgConfigFromNative()
-    toast(sent ? (I18N.lang === 'en' ? 'Test notification submitted. Check the selected system channel.' : '测试通知已提交，请检查所选系统通知渠道。') : t('settings.notifyDenied'), sent ? 'ok' : 'err')
+    const button = $('btn-test-notify')
+    if (button.disabled) return
+    const english = I18N.lang === 'en'
+    const kind = $('test-notify-kind').value
+    button.disabled = true
+    notificationFeedback('')
+    try {
+      if (!await ensureNotify()) return notificationFeedback(t('settings.notifyDenied'))
+      if (kind !== $('test-notify-kind').value) return
+      const sent = window.NativeBackground.testNotification(kind)
+      notificationFeedback(sent ? (english
+        ? 'Submitted to Android. Check the notification shade. This only tests the local channel.'
+        : '已提交给 Android，请查看通知栏。本次仅测试本机通知渠道。')
+        : (english ? 'Submission failed. Check system permissions and the selected channel.' : '提交失败，请检查系统通知权限和所选渠道。'), !!sent)
+    } catch {
+      notificationFeedback(english ? 'Test failed. Try again.' : '测试失败，请重试。')
+    } finally {
+      button.disabled = false
+      applyBgConfigFromNative()
+    }
     return
   }
   if (!CAP?.isNativePlatform?.()) {
@@ -8037,11 +8285,40 @@ async function sendTestNotification() {
 /* ---------------- 后台轮询（Android 前台服务） ---------------- */
 function bgBridge() { return window.NativeBackground }
 function bgBase() { return (state.server || location.origin || '').replace(/\/+$/, '') }
+function notificationStatus(cfg, english, lastTest, approvalsOn) {
+  const label = (zh, en) => english ? en : zh
+  if (!cfg) return label('网页仅在页面运行时尝试提醒。关闭页面后无法接收后台通知。', 'Web reminders require this page to be running. Closing it stops reminders.')
+  const flag = value => value === true ? label('开启', 'on') : value === false ? label('关闭', 'off') : label('未知', 'unknown')
+  const stamp = value => {
+    const time = new Date(Number(value))
+    return time.getTime() > 0 ? time.toLocaleString(english ? 'en-US' : 'zh-CN') : label('暂无记录', 'none yet')
+  }
+  const receiver = cfg.loginExpired ? label('登录失效', 'login expired') : !cfg.enabled ? label('未开启', 'off')
+    : cfg.serviceRunning === true ? label('运行中', 'running') : cfg.serviceRunning === false ? label('未运行', 'stopped') : label('未知', 'unknown')
+  return [
+    label('系统通知 ', 'System ') + flag(cfg.notificationsEnabled),
+    label('审批渠道 ', 'Approvals ') + flag(cfg.attentionChannelEnabled) + ' · ' + label('结果渠道 ', 'Results ') + flag(cfg.taskChannelEnabled),
+    label('后台接收 ', 'Background ') + receiver,
+    label('上次成功轮询 ', 'Last successful poll ') + stamp(cfg.lastSuccessAt),
+    label('上次确认收到本机测试通知 ', 'Last local test confirmed ') + stamp(lastTest),
+    approvalsOn === false ? label('审批提醒已关闭，测试通知不受此开关影响。', 'Approval reminders are off. Local tests bypass this switch.') : '',
+    cfg.notifyTaskDone === false ? label('任务结束通知已关闭。', 'Task reminders are off.') : '',
+    cfg.powerSave ? label('系统省电模式已开启，提醒可能延迟。', 'Battery saver may delay reminders.') : '',
+  ].filter(Boolean).join('\n')
+}
 function applyBgConfigFromNative() {
   const b = bgBridge()
-  if (!b?.getBackgroundConfig) return
+  const check = $('notify-check-status')
+  if (!b?.getBackgroundConfig) {
+    if (check) check.textContent = notificationStatus(null, I18N.lang === 'en')
+    return
+  }
   try {
     const cfg = JSON.parse(b.getBackgroundConfig() || '{}')
+    if (check) {
+      const lastTest = typeof LS !== 'undefined' && LS.get('notificationTestSeenAt', '')
+      check.textContent = notificationStatus(cfg, I18N.lang === 'en', lastTest, $('opt-notify')?.checked)
+    }
     $('opt-bg-poll').checked = !!cfg.enabled
     const v = String(cfg.intervalMin ?? 1)
     const opts = Array.from($('bg-interval')?.options || [])
@@ -8052,16 +8329,12 @@ function applyBgConfigFromNative() {
     if (status) {
       status.removeAttribute('data-i18n')
       status.textContent = cfg.loginExpired ? t('settings.bgAuthFailed') : cfg.enabled && cfg.serviceRunning === false
-        ? (I18N.lang === 'en' ? 'Background receiver is not running. Reopen the app or toggle to retry. ' : '后台接收未运行，返回应用或重新开关后重试。') + (cfg.serviceState || '')
-        : cfg.enabled && cfg.serviceRunning === true ? (I18N.lang === 'en' ? 'Background receiver is running.' : '后台接收运行中。') + (cfg.lastSuccessAt ? ' ' + new Date(cfg.lastSuccessAt).toLocaleTimeString() : '') : ''
-      const blocked = []
-      if (cfg.notificationsEnabled === false) blocked.push(I18N.lang === 'en' ? 'System notifications disabled' : '系统通知已关闭')
-      if (cfg.attentionChannelEnabled === false) blocked.push(I18N.lang === 'en' ? 'Approval channel disabled' : '审批提醒渠道已关闭')
-      if (cfg.taskChannelEnabled === false) blocked.push(I18N.lang === 'en' ? 'Task result channel disabled' : '任务结果渠道已关闭')
-      if (blocked.length) status.textContent = [status.textContent, ...blocked].filter(Boolean).join(' · ')
+        ? (I18N.lang === 'en' ? 'Receiver stopped. Toggle to retry. ' : '后台接收未运行，重新开关后重试。') + (cfg.serviceState || '') : ''
       status.classList.toggle('hidden', !status.textContent)
     }
-  } catch {}
+  } catch {
+    if (check) check.textContent = I18N.lang === 'en' ? 'Status unavailable' : '暂时无法读取通知状态'
+  }
 }
 function saveBgConfig(enabled) {
   const b = bgBridge()
@@ -8787,7 +9060,8 @@ function showView(id, pluginRoute = 'manage') {
   if (id !== 'view-session') conversationView?.pause()
   if (id !== 'view-session' && document.body.classList.contains('in-session') && state.current) void archiveEmptySessionOnLeave(state.current)
   const leavingSchedule = id !== 'view-schedule' && !$('view-schedule').classList.contains('hidden')
-  for (const v of ['view-home', 'view-files', 'view-session', 'view-activity', 'view-plugins', 'view-settings', 'view-schedule']) $(v).classList.toggle('hidden', v !== id)
+  for (const v of ['view-home', 'view-files', 'view-devices', 'view-session', 'view-activity', 'view-plugins', 'view-settings', 'view-schedule']) $(v).classList.toggle('hidden', v !== id)
+  globalThis.DshDeviceHub?.view(id)
   if (leavingSchedule) hostSchedule?.leave()
   if (id === 'view-schedule') void hostSchedule?.refresh(true)
   // 离开会话页必须清掉 in-session, 否则其他页面顶栏被 body 样式隐藏
@@ -8830,6 +9104,7 @@ function showSettingsPage(name) {
     openSections?.forEach(section => { section.open = false })
   }
   window.scrollTo(0, 0)
+  if (name === 'notify') applyBgConfigFromNative()
   if (name === 'model') void loadModelSettings()
   if (name === 'general' && typeof initTurnDiffSetting === 'function') initTurnDiffSetting()
 }
@@ -8837,13 +9112,14 @@ function showSettingsPage(name) {
 function renderFirstPair() {
   const panel = $('first-pair')
   if (!panel) return
-  const show = !!CAP?.isNativePlatform?.() && !state.token && !state.servers.length
+  const show = !!globalThis.DshDeviceHub?.pairing() || (!!CAP?.isNativePlatform?.() && !state.token && !state.servers.length)
   panel.hidden = !show
   $('view-home').classList.toggle('first-connection', show)
 }
 
 function updateConn() {
   renderFirstPair()
+  globalThis.DshDeviceHub?.refresh()
   state.composerFiles?.refresh()
   overviewDetector?.observe()
   const el = $('conn-badge')
@@ -8957,6 +9233,7 @@ function applyPairUrl(url, options = {}) {
   try {
     const u = new URL(String(url).trim())
     if (u.protocol !== 'dshremote:' || u.hostname !== 'pair') return false
+    if (u.searchParams.has('device')) return false
     if (u.searchParams.has('secure')) {
       const bridge = window.NativeE2ee
       if (!bridge?.supported?.() || !window.DshE2eeTransport?.resolve || window.DSH_REMOTE_E2EE_DISABLED ||
@@ -9033,6 +9310,7 @@ function applyPairUrl(url, options = {}) {
         state.servers.unshift(item)
       }
       if (hostId) {
+        if (options.personal && options.computer) item.computer = options.computer
         item.pairing = { id: hostId, source: 'qr', port: Number(new URL(server).port || 80),
           localName: /^[a-z0-9-]{1,63}\.local$/.test(localName) ? localName : '',
           excluded }
@@ -9065,7 +9343,7 @@ function applyPairUrl(url, options = {}) {
       relaySetup = { id: setupId, token: tok, servers }
       // First-time users can accept the same explicit security prompt on
       // Home. Do not move them away from the conversations they just opened.
-      if (previousToken) {
+      if (previousToken && !options.personal) {
         showView('view-settings')
         showSettingsPage('cloud-relay')
       }
@@ -9078,6 +9356,7 @@ function applyPairUrl(url, options = {}) {
     // Even a repeat scan of the same URL needs a new host.describe. An
     // in-flight request can predate this scan and its pairing metadata.
     if (hostId && typeof refreshHostDescription === 'function') void refreshHostDescription({ afterPair: true })
+    if (!alreadyPaired && typeof offerNotificationCheck === 'function') offerNotificationCheck()
     return true
   } catch {
     return false
@@ -9333,8 +9612,9 @@ async function scanPair(source) {
       const liveRaw = await scanPairLive()
       if (liveRaw !== undefined) {
         if (!liveRaw) return toast(t('scan.cancelled'), 'ok')
+        if (await globalThis.DshDeviceHub?.scan(liveRaw)) return
         if (applyPairUrl(liveRaw)) {
-          toast(t('scan.paired', { count: state.lastPairCount }), 'ok')
+          if (globalThis.DshDeviceHub?.paired()) return
           openStreams()
           refreshAll()
         } else toast(t('scan.notPair'), 'err')
@@ -9364,8 +9644,9 @@ async function scanPair(source) {
     if (!photo?.dataUrl) { toast(t('scan.noPhoto'), 'err'); return }
     const raw = await decodeQrDataUrl(photo.dataUrl)
     if (!raw) { toast(t('scan.noQr'), 'err'); return }
+    if (await globalThis.DshDeviceHub?.scan(raw)) return
     if (applyPairUrl(raw)) {
-      toast(t('scan.paired', { count: state.lastPairCount }), 'ok')
+      if (globalThis.DshDeviceHub?.paired()) return
       openStreams()
       refreshAll()
     } else {
@@ -9382,8 +9663,12 @@ function bindNativeLinks() {
   if (!CAP?.isNativePlatform?.()) return
   try {
     const connect = data => {
+      if (data?.url && globalThis.DshDeviceHub && /[?&]device=/.test(data.url)) {
+        void globalThis.DshDeviceHub.scan(data.url,true)
+        return
+      }
       if (!data?.url || !applyPairUrl(data.url, { confirmExisting: true })) return
-      toast(t('scan.pairedLink', { count: state.lastPairCount }), 'ok')
+      if (globalThis.DshDeviceHub?.paired()) return
       openStreams()
       void refreshAll()
     }
@@ -9441,7 +9726,14 @@ function initToken() {
   }
   if (globalThis.DSH_REMOTE_E2EE_DISABLED === true) disableE2eeState()
   $('token-desc').textContent = state.token ? t('token.savedLocal') : t('token.notSet')
-  $('server-desc').textContent = state.server || t('servers.defaultDesc')
+  $('server-desc').textContent = displayServerUrl(state.server) || t('servers.defaultDesc')
+}
+
+function displayServerUrl(raw) {
+  try {
+    const url = new URL(raw)
+    return url.origin + (url.pathname === '/' ? '' : url.pathname)
+  } catch { return '' }
 }
 
 let dshControlPollPromise = null
@@ -9714,8 +10006,9 @@ const THEME_META = [
 
 function renderThemeBtn() {
   const btn = $('btn-theme')
-  if (btn) btn.textContent = t('theme.' + window.DSHTheme.get())
+  if (btn) btn.textContent = window.DSHTheme.currentSkin?.()?.name || t('theme.' + window.DSHTheme.get())
 }
+window.addEventListener('dsh-theme-change', renderThemeBtn)
 
 function openThemePanel() {
   window.DSHTheme.openPicker({
@@ -9920,6 +10213,7 @@ function bindUi() {
     workspaceActions.querySelector('summary').focus()
   })
   $('session-workspace-filter').addEventListener('change', (e) => {
+    globalThis.DshDeviceHub?.filterChanged()
     state.workspaceFilter = e.target.value
     if (state.workspaceFilter) LS.set('workspaceFilterV1', state.workspaceFilter)
     else LS.del('workspaceFilterV1')
@@ -10089,14 +10383,6 @@ function bindUi() {
   $('announcement-next').addEventListener('click', () => showAnnouncementAt(state.announcementIndex + 1))
   $('announcement-later').addEventListener('click', () => closeAnnouncement(false))
   $('announcement-confirm').addEventListener('click', () => closeAnnouncement(true))
-  const saveAnnouncementDraft = () => {
-    const item = state.announcement
-    if (item?.poll?.legacy === false && window.DshAnnouncementForms) {
-      state.announcementDrafts ||= Object.create(null)
-      state.announcementDrafts[announcementVoteKey(item.id, item.poll.id)] = window.DshAnnouncementForms.read($('announcement-poll-options'), item.poll)
-    }
-    $('announcement-poll-submit').disabled = !!state.announcementSubmitting
-  }
   $('announcement-poll-options').addEventListener('change', saveAnnouncementDraft)
   $('announcement-poll-options').addEventListener('input', saveAnnouncementDraft)
   $('announcement-poll-submit').addEventListener('click', submitAnnouncementVote)
@@ -10159,6 +10445,21 @@ function bindUi() {
     openStreams(); toast(t('scan.paired', { count: state.lastPairCount }), 'ok')
   })
   $('btn-group-add').addEventListener('click', addGroup)
+  $('host-add-target').addEventListener('click', () => {
+    const addresses = $('workflow-settings-servers-local')
+    if (addresses) addresses.open = true
+    $('group-select-btn').focus()
+  })
+  $('host-filter').addEventListener('input', filterHostGroups)
+  $('group-select').addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || $('group-select-menu').classList.contains('hidden')) return
+    e.stopPropagation()
+    closeGroupMenu()
+    $('group-select-btn').focus()
+  })
+  $('group-select').addEventListener('focusout', e => {
+    if (!e.currentTarget.contains(e.relatedTarget)) closeGroupMenu()
+  })
   $('group-select-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleGroupMenu() })
   $('group-drawer-trigger').addEventListener('click', () => { groupDrawerOpen() ? closeGroupDrawer() : openGroupDrawer() })
   $('group-drawer-close').addEventListener('click', () => closeGroupDrawer())
@@ -10214,22 +10515,15 @@ function bindUi() {
     else showView('view-activity')
   })
   $('group-drawer-list').addEventListener('click', (e) => {
-    const option = e.target.closest('[data-quick-group]')
+    const option = e.target.closest('[data-quick-host]')
     if (!option) return
-    const group = option.dataset.quickGroup
+    const host = personalComputers().find(h => h.key === option.dataset.quickHost)
     closeGroupDrawer({ restoreFocus: false })
-    if (group !== state.activeGroup) switchGroup(group)
+    if (host) void DshDeviceHub.select(host)
   })
   $('group-drawer-manage').addEventListener('click', () => {
     closeGroupDrawer({ restoreFocus: false })
-    showView('view-settings')
-    showSettingsPage('servers')
-    const addresses = $('workflow-settings-servers-local')
-    if (addresses) {
-      addresses.open = true
-      addresses.querySelector('summary')?.focus({ preventScroll: true })
-      addresses.scrollIntoView({ block: 'start' })
-    }
+    showView('view-devices')
   })
   document.addEventListener('keydown', keepGroupDrawerFocus)
   document.addEventListener('click', (e) => {
@@ -10290,12 +10584,26 @@ function bindUi() {
   $('opt-notify').addEventListener('change', async (e) => {
     if (e.target.checked) {
       const ok = await ensureNotify()
-      if (!ok) { e.target.checked = false; return toast(t('settings.notifyDenied')) }
+      if (!ok) { e.target.checked = false; applyBgConfigFromNative(); return toast(t('settings.notifyDenied')) }
     }
     LS.set('notify', e.target.checked ? '1' : '0')
     window.NativeBackground?.setPendingNotificationsEnabled?.(e.target.checked)
+    applyBgConfigFromNative()
   })
   $('btn-test-notify').addEventListener('click', sendTestNotification)
+  $('notify-pair-open').addEventListener('click', () => {
+    $('notify-pair-check').hidden = true
+    showView('view-settings')
+    showSettingsPage('notify')
+  })
+  $('notify-pair-later').addEventListener('click', () => { $('notify-pair-check').hidden = true })
+  $('notify-check-refresh').addEventListener('click', applyBgConfigFromNative)
+  $('test-notify-kind').addEventListener('change', () => notificationFeedback(''))
+  $('notify-check-seen').addEventListener('click', () => {
+    LS.set('notificationTestSeenAt', String(Date.now()))
+    notificationFeedback(I18N.lang === 'en' ? 'Local test receipt confirmed.' : '已确认收到本地测试通知。')
+    applyBgConfigFromNative()
+  })
   $('btn-announcement-history').addEventListener('click', openAnnouncementHistory)
   // 启动时清理旧版 LocalNotifications 和前台提醒服务，提醒交给 dsh-cost-meter。
   restorePeakReminders()
@@ -10321,12 +10629,13 @@ function bindUi() {
         return toast(t('settings.bgNeedToken'), 'err')
       }
       const ok = await ensureNotify()
-      if (!ok) { e.target.checked = false; return toast(t('settings.notifyDenied')) }
+      if (!ok) { e.target.checked = false; applyBgConfigFromNative(); return toast(t('settings.notifyDenied')) }
       const saved = saveBgConfig(true)
       applyBgConfigFromNative()
       toast(saved ? t('settings.bgOn') : (I18N.lang === 'en' ? 'Could not start background receiver. Check system restrictions.' : '后台接收启动失败，请检查系统限制后重试。'), saved ? 'ok' : 'err')
     } else {
       saveBgConfig(false)
+      applyBgConfigFromNative()
       toast(t('settings.bgOff'), 'ok')
     }
   })
@@ -10336,6 +10645,7 @@ function bindUi() {
   $('opt-task-done')?.addEventListener('change', async event => {
     if (event.target.checked && !await ensureNotify()) { event.target.checked = false; toast(t('settings.notifyDenied'), 'err') }
     if (bgBridge()?.saveBackgroundConfig) saveBgConfig($('opt-bg-poll')?.checked)
+    applyBgConfigFromNative()
   })
   renderPresets()
   renderPresetMenu()
@@ -10461,6 +10771,24 @@ function mountWorkflow() {
     },
     command: runSlashCommand, refresh: refreshAll, retry: () => { openStreams(true); startOverviewDetection(true); void refreshAll() },
     operations: () => { const connection=captureConnection(); return { url:apiUrl,headers:{authorization:'Bearer '+connection.token},valid:connection.valid } },
+    importTree: tree=>{
+      importPersonalTree(tree)
+      window.DshDeviceHub?.installTree(tree, false)
+    },
+    selectTreeHost: host=>{
+      if(state.treeOrigin===host.id&&globalThis.DshWebSession)return location.reload()
+      const entry=state.servers.find(s=>s.treeHost===host.id||s.connectedTreeHost===host.id||s.pairing?.id===host.id)
+      if(entry)switchGroup(entry.group)
+      else toast('此主机没有已验证的可用地址，请通过局域网连接或配置加密配对。','err')
+    },
+    relayHost: () => {
+      // The selected group may still be probing its routes. Only name the connection in use.
+      const entry = currentServerEntry()
+      if (!entry || !state.token || serverToken(entry) !== state.token) return null
+      const host = personalComputers().find(h => h.active)
+      return { group: host?.name || entry.group, addresses: host?.entries.length ?? groupServers(entry.group).length,
+        automatic: state.autoSelect[entry.group] !== false, changing: entry.group !== state.activeGroup }
+    },
     relay: () => { const connection=captureConnection(); return { url:()=>adminApiUrl('/admin/api/relay'),headers:{authorization:'Bearer '+connection.token,...clientIdHeaders()},valid:connection.valid,connected:!!connection.token,setupId:relaySetupFor(connection),pairingHostId:verifiedPairingId() } },
     syncRelayActivation: globalThis.DSH_REMOTE_E2EE_DISABLED !== true && CAP?.isNativePlatform?.() ? status => syncRelayActivation(status.activationId, true) : undefined,
     e2eeAutoPaired: globalThis.DSH_REMOTE_E2EE_DISABLED === true ? undefined : saveAutoPairedRelay,
@@ -10508,36 +10836,97 @@ function mountWorkflow() {
       if (row.sessionId === state.current) void resyncCurrentSession()
     },
   })
-  mountOnboarding()
+  mountDeviceHub()
 }
 
-function mountOnboarding() {
-  window.DshOnboarding?.mount({
-    snapshot: () => ({ connection: connectionGeneration, session: state.current, hasSessions: state.sessions.length > 0,
-      connected: navigator.onLine !== false && !!state.token && dshReachable()
-        && (!!state.streamsOk?.mux || (connectionSnapshot().links.mux.state === 'poll')),
-      sessionReady: state.sessionRecovery.status === 'ready' && !state.history.loading }),
-    actions: {
-      connect: () => { showView('view-settings'); showSettingsPage('servers') },
-      session: () => { showView('view-home'); return newSession() },
-      message: () => { if (state.current) showView('view-session'); else { showView('view-home'); return newSession() } },
-      results: () => window.DshWorkflow?.showOperations(),
-      files: () => showView('view-files'),
-      branch: () => { if (state.current) showView('view-session'); else showView('view-home') },
-      doctor: openDoctor,
-      feedback: () => openFeedbackModal({ preserveDraft: true }),
+function importPersonalTree(tree) {
+  if (!state.server && globalThis.DshWebSession?.handle === state.token) state.treeOrigin = tree.host
+  const current = currentServerEntry()
+  if (current && serverToken(current) === state.token) current.connectedTreeHost = tree.host
+  let changed = globalThis.DshAccountTree?.mergeRoutes(state,tree,newServerId)
+  for (const entry of state.servers) {
+    const host = tree.hosts.find(h => h.id === (entry.pairing?.id || entry.treeHost || entry.connectedTreeHost))
+    if (host && entry.computer !== host.name && (entry.treeOwner === tree.account || serverToken(entry) === state.token)) {
+      entry.computer = host.name
+      changed = true
+    }
+  }
+  if (changed) { saveServers(); renderServers() }
+}
+
+// Only change the selected group after a route of this exact host and
+// credential has passed its usual identity check. A failed switch is inert.
+async function selectPersonalHost(host, valid) {
+  const connection = captureConnection(), group = state.activeGroup
+  const request = selectPersonalHost.request = (selectPersonalHost.request || 0) + 1
+  const entries = host.entries.filter(s => state.servers.includes(s))
+  const manual = entries.find(s => state.autoSelect[s.group] === false && s.id === state.groupActive[s.group])
+  const choices = manual ? [manual] : entries.filter(s => state.autoSelect[s.group] !== false)
+  const check = async s => {
+    const token=serverToken(s), url=s.url
+    try { return { entry:s, ms:await pingServer(url,token,s.pairing), token, url } }
+    catch { return null }
+  }
+  const current = () => valid() && connection.valid() && group === state.activeGroup && request === selectPersonalHost.request
+  const available = results => results.filter(c => Number.isFinite(c?.ms)).sort((a,b) => a.ms-b.ms)[0]
+  let best = available(await Promise.all(choices.filter(s => s.pairing?.source !== 'relay').map(check)))
+  if (!best && current()) best = available(await Promise.all(choices.filter(s => s.pairing?.source === 'relay').map(check)))
+  if (!best || !current() || best.url !== best.entry.url || serverToken(best.entry) !== best.token ||
+      !personalComputers().some(h => h.key === host.key && h.entries.includes(best.entry))) return false
+  const entry = best.entry
+  selectFastestServer.request = (selectFastestServer.request || 0) + 1
+  state.selectingServer = false
+  resetFsForServer()
+  state.activeGroup = entry.group
+  state.groupActive[entry.group] = entry.id
+  state.server = entry.url
+  state.token = best.token
+  LS.set('token', state.token)
+  saveServers()
+  renderServers()
+  syncBgConfig()
+  if (entry.pairing) schedulePairedRefresh(true)
+  openStreams()
+  void refreshHostDescription()
+  return true
+}
+
+function mountDeviceHub() {
+  const rows = items => items.filter(s => s?.sessionId && !s.parentSessionId && s.origin !== 'subagent')
+    .map(s => ({ id:s.sessionId, title:sessionLabelOf(s), running:!!s.running }))
+  window.DshDeviceHub?.mount({
+    state, first:renderFirstPair, show:showView, select:selectPersonalHost, importTree:importPersonalTree,
+    name:() => phoneModelLabel() || (I18N.lang === 'en' ? 'My phone' : '我的手机'),
+    scope:personalHostScope, advanced:openAdvancedConnections,
+    forget:key => LS.del(key),
+    history:key => {
+      const items = cacheRead(key,[])
+      return Array.isArray(items) ? items.filter(r => Array.isArray(r) && typeof r[0] === 'string' && Number.isFinite(r[1])) : []
     },
-    example: value => {
-      const input = $('composer-input')
-      if (!state.current || input.value.trim()) return false
-      input.value = value
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-      showView('view-session'); input.focus()
-      return true
+    saveHistory:cacheWrite, rows:() => rows(topLevelSessions().filter(s => !state.wbArchived.includes(s.sessionId))),
+    cached:host => {
+      for (const s of host.entries) {
+        const key = connectionCacheKey('sessions',s.url,serverToken(s))
+        const items = globalThis.DshSessionCache?.readKey ? globalThis.DshSessionCache.readKey(key) : cacheRead(key)
+        if (Array.isArray(items) && items.length) return rows(items)
+      }
+      return []
     },
-    closePractice: () => {
-      closeNewSessionModal(); closeFeedbackModal(); window.DshWorkflow?.close()
+    context:() => {
+      const connection = captureConnection()
+      return { endpoint:adminApiUrl('/admin/api/tree'), valid:connection.valid,
+        headers:{ authorization:'Bearer '+connection.token,...clientIdHeaders() } }
     },
+    settings:name => { showView('view-settings'); showSettingsPage(name) },
+    status:() => DshNetwork.connectionLabel(connectionSnapshot().primary,I18N.lang === 'en'),
+    add:() => {
+      if (CAP?.isNativePlatform?.()) return scanPair('CAMERA')
+      showView('view-settings'); showSettingsPage('servers')
+    },
+    apply:applyPairUrl, connect:() => { openStreams(true); void refreshAll() },
+    refresh:refreshAll, reload:refreshSessions, open:openSession, warn:msg => toast(msg,'err'),
+    success:() => toast(I18N.lang === 'en' ? 'Connected' : '已连接电脑','ok'),
+    restore:filter => { state.workspaceFilter=filter; renderWorkspaceNavigation(); renderSessions() }
   })
 }
 
@@ -10547,7 +10936,7 @@ async function clearWorkflowData(kind) {
     images: english ? 'Clear cached images on this device? Images will download again when viewed.' : '清除本机图片缓存？再次查看时会重新下载。',
     caches: english ? 'Clear history and image caches? Connections and preferences will be kept.' : '清除本机历史和图片缓存？保留连接、凭证与偏好设置。',
     connection: english ? 'Remove this connection, credential and its caches? Other connections will be kept.' : '移除当前地址、保存的凭证及其缓存？其他连接条目保留。',
-    all: english ? 'Clear all Remote settings and credentials on this device and stop background reminders?' : '清除本机全部 Remote 配置与凭证，并停止后台轮询和提醒？主机数据保留。' }
+    all: english ? 'Clear all local Remote settings, local skins and credentials and stop background reminders? Host data stays.' : '清除本机全部 Remote 配置、本地皮肤与凭证，并停止后台轮询和提醒？主机数据保留。' }
   if (!confirm(messages[kind])) return
   if (['history','images','caches'].includes(kind)) {
     clearTimeout(scheduleHistoryCacheSave._t)
@@ -10574,6 +10963,7 @@ async function clearWorkflowData(kind) {
     const current = currentServerEntry()
     const remaining = current ? state.servers.filter(server => server.id !== current.id) : state.servers
     if (globalThis.DSH_REMOTE_E2EE_DISABLED !== true && !remaining.some(server => server.url === state.server) && window.NativeE2ee?.remove?.(state.server) === false) return toast(english ? 'Unable to remove encrypted pairing.' : '加密配对未能清理，请重试。','err')
+    if (current) globalThis.DshDeviceHub?.forget(current)
     if (current) state.servers = state.servers.filter(server => server.id !== current.id)
     state.groupActive[state.activeGroup] = ''
     state.token = ''; state.server = ''; LS.del('token'); LS.del('server'); saveServers()
@@ -10587,7 +10977,7 @@ async function clearWorkflowData(kind) {
   await window.DshImageCache.clear()
   clearAllSessionCaches()
   resetAnnouncementStorage()
-  window.DshWorkflow.clearStorage()
+  if (await window.DshWorkflow.clearStorage() === false) window.alert(english ? 'Could not clear the local skin library.' : '本地皮肤库未能清除。')
   if (globalThis.DSH_REMOTE_E2EE_DISABLED !== true && window.NativeE2ee?.clear?.() === false) return toast(english ? 'Encrypted pairing could not be cleared. Retry.' : '加密配对未能清理，请重试。','err')
   location.reload()
 }
@@ -10664,7 +11054,7 @@ globalThis.DshCua?.mount({
 
 globalThis.DshCacheUpgrade?.mount({
   scopes:()=>state.servers.flatMap(server=>connectionCacheReadKeys('history',server.url,serverToken(server))),
-  safe:()=>!state.current&&!state.approvals.length&&!state.questions.length&&!composerSending
+  safe:()=>!window.DSHTheme?.isPicking?.()&&!state.current&&!state.approvals.length&&!state.questions.length&&!composerSending
     &&![...document.querySelectorAll('textarea,input:not([type="checkbox"]):not([type="radio"])')].some(input=>input.getBoundingClientRect().width&&input.value)
     &&!document.querySelector('[data-transfer-id]')&&!state.sessions.some(session=>session.running)
 })

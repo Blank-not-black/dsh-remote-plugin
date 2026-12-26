@@ -46,18 +46,19 @@ const THEME_META = [
   { id: 'miku', sw: ['#F3FFFC', '#FFFFFF', '#126D69'] }
 ]
 function themeGet() {
+  if (globalThis.DSHTheme) return globalThis.DSHTheme.get()
   const v = LS.get('dshTheme', '')
   return THEME_META.some(m => m.id === v) ? v : 'fish'
 }
 function themeApply() {
   const v = themeGet()
-  document.documentElement.setAttribute('data-theme', v)
-  const meta = THEME_META.find(m => m.id === v) || THEME_META[0]
+  if (!globalThis.DSHTheme) document.documentElement.setAttribute('data-theme', v)
   const btn = $('btn-theme')
-  if (btn) btn.textContent = t('ds.theme.' + meta.id)
-  return meta.id || 'default'
+  if (btn) btn.textContent = globalThis.DSHTheme?.currentSkin?.()?.name || t('ds.theme.' + v)
+  return v
 }
-function themeSet(id) { LS.set('dshTheme', id); themeApply() }
+function themeSet(id) { window.DSHTheme.set(id); themeApply() }
+globalThis.addEventListener?.('dsh-theme-change', themeApply)
 themeApply()
 
 /* ---------------- 状态 ---------------- */
@@ -129,6 +130,8 @@ for (const key of ['server', 'token']) {
       state.hostInfo = null
       resetRealtimeConnection()
       if (typeof planReviewController !== 'undefined') planReviewController?.reset?.()
+      if (typeof turnDiffController !== 'undefined') turnDiffController?.reset?.()
+      if (typeof approveApproval === 'function') approveApproval.inFlight = null
       state.current = null; state.history = emptyDesktopHistory(); state.subagentSessions = {}; window.DshSubagents?.reset()
       state.composerFiles?.clear()
       state.models = { loaded: false, loading: false, groups: [], current: null, failures: [] }
@@ -939,7 +942,7 @@ function loadServers() {
   try { data = JSON.parse(LS.get('servers-v2', '')) } catch {}
   if (!data || !Array.isArray(data.servers)) { migrateServersV1(); return }
   const legacyToken = normalizedServerToken(state.token || LS.get('token', ''))
-  state.servers = data.servers.filter(s => s && typeof s.url === 'string').map(s => ({ id: s.id || newServerId(), url: s.url.replace(/\/+$/, ''), note: s.note || '', group: s.group || '默认', token: s.token == null ? legacyToken : normalizedServerToken(s.token) }))
+  state.servers = data.servers.filter(s => s && typeof s.url === 'string').map(s => ({ id: s.id || newServerId(), url: s.url.replace(/\/+$/, ''), note: s.note || '', group: s.group || '默认', token: s.token == null ? legacyToken : normalizedServerToken(s.token),...(typeof s.treeOwner==='string'&&typeof s.treeHost==='string'?{treeOwner:s.treeOwner,treeHost:s.treeHost}:{}) }))
   state.groups = Array.isArray(data.groups) && data.groups.length ? data.groups : ['默认']
   state.activeGroup = state.groups.includes(data.activeGroup) ? data.activeGroup : '默认'
   state.autoSelect = data.autoSelect || {}
@@ -967,6 +970,11 @@ function serverCandidates() {
   return list
 }
 function pingServer(base, token) {
+  const treeHost=state.servers.find(s=>s.treeHost&&s.url===base&&s.token===token)?.treeHost
+  if(treeHost) return DshNetwork.pairingAddresses(base,token,treeHost).then(ok=>ok?pingVerifiedServer(base,token):Infinity,()=>Infinity)
+  return pingVerifiedServer(base,token)
+}
+function pingVerifiedServer(base, token) {
   const u = String(base || '').replace(/\/+$/, '')
   return DshNetwork.probeGateway(u, {
     headers: token === undefined ? undefined : { authorization: token ? 'Bearer ' + token : '', 'x-dsh-remote-client': 'web', ...clientIdHeaders() },
@@ -1021,7 +1029,8 @@ async function selectFastestServer({ silent = false, reconnect = true } = {}) {
       chosenToken = manualSrv ? serverToken(manualSrv) : state.token
       if (chosen) {
         const key = serverKey(manualSrv || { url: chosen, token: state.token })
-        state.serverLatency[key] = await pingServer(chosen)
+        state.serverLatency[key] = manualSrv?.treeHost ? await pingServer(chosen,chosenToken) : await pingServer(chosen)
+        if(manualSrv?.treeHost&&!Number.isFinite(state.serverLatency[key]))return null
         ms = state.serverLatency[key]
       }
     }
@@ -1567,8 +1576,12 @@ function onMuxFrame(full) {
   if (f.type === 'session/event') return onSessionEvent(f.sessionId, f.event, { replay: f.replay === true })
   if (f.type === 'approval/requested') {
     state.approvals = state.approvals.filter(a => a.approvalId !== f.approvalId)
-    state.approvals.push({ ...f, rpcId: full.rpcId })
+    const item = { ...f, rpcId: full.rpcId }
+    state.approvals.push(item)
     collectApprovalFrame(f)
+    if (item.callId && item.arguments == null) {
+      void window.DshApprovalRecords?.hydrate?.(item, state, captureConnection(), rpc, renderNotifStack)
+    }
     renderNotifStack()
     return
   }
@@ -1910,9 +1923,11 @@ function setGoalCollapsed(sessionId, goal, collapsed) {
 }
 function onSessionEvent(sessionId, event, meta = {}) {
   if (state.current === sessionId) state.composerFiles?.observe?.([event])
+  if (event?.type === 'tool/call' && window.DshApprovalRecords?.observeCall?.(state.approvals, sessionId, event)) renderNotifStack()
   if (typeof planReviewController !== 'undefined') planReviewController?.handleEvent?.(sessionId, event)
   if (typeof turnDiffController !== 'undefined') turnDiffController?.handleEvent?.(sessionId, event)
   if (collectApprovalEvent(sessionId, event)) renderApprovalRecordsDesktop()
+  if (sessionId === state.current && event?.type === 'approval/decided') renderHistory(false, 'fixed')
   observeCompactionEvent(sessionId, event, meta)
   const failedSession = state.byId.get(sessionId)
   if (event?.type === 'turn/end' && event.data?.reason?.kind === 'error' && failedSession) {
@@ -2398,9 +2413,7 @@ function isHumanUserMessage(event) {
 function shouldShowEvent(type, event) {
   if (!INTERESTING_EVENTS.has(type)) return false
   if (type === 'user/message' && !isHumanUserMessage(event)) {
-    const data = event?.data || {}
-    const blocks = data.message?.content || data.content || []
-    return systemReminderText(blocks).length > 0
+    return window.DshActivity.reminderTexts(event?.data || {}).length > 0
   }
   return true
 }
@@ -2483,22 +2496,18 @@ function blockHtml(b,index=0,context={}) {
   }
   return ''
 }
-function systemReminderText(blocks) {
-  if (!Array.isArray(blocks)) return ''
-  return blocks
-    .filter(b => b && typeof b === 'object' && b.type === 'text' && String(b.text ?? '').trimStart().startsWith('<system-reminder>'))
-    .map(b => String(b.text ?? ''))
-    .join('\n')
-}
 function eventHtml(entry) {
+  if (entry.view?.reminders) return window.DshActivity.remindersHtml(entry.view.reminders)
   if (entry.view?.failureGroup) return window.DshActivity.failureGroupHtml(entry.view.failureGroup, item => eventHtml(item))
   const ev = entry.event || {}
   const data = ev.data || {}
   const type = ev.type || 'event'
   const failure = window.DshActivity?.failureHtml?.(window.DshActivity.failure(ev), false, entry.view?.continuation) || ''
-  if (entry.view?.turnResult) return failure + window.DshTurnResults.html(entry.view.turnResult)
+  if (type === 'turn/end') {
+    const review = window.DshTurnResults?.reviewHtml?.(entry) || ''
+    return failure + review + (entry.view?.turnResult ? window.DshTurnResults.html(entry.view.turnResult) : '')
+  }
   if (type === 'turn/start') return failure
-  if (type === 'turn/end') return failure + (entry.view?.turnDiffHtml || '')
   if (type === 'deliverables/presented' || type === 'workspace/changes') return ''
   if (type === 'assistant/attempt') return window.DshActivity?.attemptHtml?.(ev) || ''
   if (entry.view?.activityTurn) return window.DshActivity.turnHtml(entry.view.activityTurn)
@@ -2509,11 +2518,6 @@ function eventHtml(entry) {
     const msg = data.message || {}
     const role = data.role || msg.role || (type.startsWith('user') ? 'user' : 'assistant')
     const blocks = msg.content || data.content || []
-    const sysText = type === 'user/message' ? systemReminderText(blocks) : ''
-    if (sysText) {
-      const shown = sysText.length > 400 ? sysText.slice(0, 400) + '…' : sysText
-      return `<details class="event ds-tool ds-event-detail"><summary>${esc(t('ds.eventSystemReminder'))}</summary><pre>${esc(shown)}</pre></details>`
-    }
     if (type === 'user/message' && !isHumanUserMessage(ev)) return ''
     const text = blocks.map((block,index)=>blockHtml(block,index,{...data,seq:entry.seq,suppressBlockTools:state.history.suppressBlockTools})).join('')
     if (!text) return ''
@@ -2547,6 +2551,7 @@ function bindTurnResultActions() {
     copy: copyText, notice: toast,
   })
   window.DshTurnResults.bind($('history'), {
+    chooseWorkspace: () => openNewSessionModal(),
     capture: () => {
       const connection = captureConnection(), sessionId = state.current, history = state.history
       return { sessionId, entries: history.visible, key: JSON.stringify([connection.server, connection.token]), canFork: canForkTurnResult(),
@@ -2582,6 +2587,7 @@ function renderHistory(reset=false, mode='auto') {
     running: !!state.byId.get(state.current)?.running,
     suppressBlockTools: state.history.suppressBlockTools,
   })
+  if (window.DshApprovalRecords?.decorate) prepared = window.DshApprovalRecords.decorate(prepared, state.approvalRecords, state.current)
   if (window.DshTurnResults) {
     prepared = window.DshTurnResults.decorate(prepared, state.history.visible, { sessionId: state.current, canFork: canForkTurnResult() })
     bindTurnResultActions()
@@ -2589,7 +2595,9 @@ function renderHistory(reset=false, mode='auto') {
   if (typeof turnDiffController !== 'undefined' && turnDiffController) {
     turnDiffController.setLayout('desktop')
     turnDiffController.setSession(state.current)
-    if (typeof turnDiffHtmlFor === 'function') prepared = prepared.map(entry => ({ ...entry, view: { ...entry.view, turnDiffHtml: turnDiffHtmlFor(entry) } }))
+    const turnDiffHtmlFor = window.DshTurnDiff.transcript(turnDiffController.view())
+    prepared = prepared.map(entry => entry.event?.type === 'turn/end'
+      ? { ...entry, view: { ...entry.view, turnFiles: turnDiffHtmlFor(entry) } } : entry)
   }
   if (activity?.withContinuation && activeGatewayCapability('sessionContinuation') === true) {
     const sessionId = state.current, history = state.history, connection = captureConnection()
@@ -3029,6 +3037,15 @@ function serverLabel() {
   const cur = currentServerEntry()
   return cur ? (cur.note || cur.url) : (state.server || location.host)
 }
+function approvalCard(item, placement) {
+  const session = state.byId.get(item.sessionId)
+  const server = currentServerEntry()
+  return window.DshSessionDeck.approvalHtml(item, desktopApprovalDetail(item), {
+    placement, server: state.server || location.origin,
+    note: server && serverToken(server) === state.token ? server.note : '',
+    workspace: session?.cwd, session: session ? sessionLabelOf(session) : item.sessionId,
+  })
+}
 function desktopApprovalDetail(a) {
   const lines = []
   if (a?.reason) lines.push(window.DshApprovalRecords?.displayReason(a.reason) || String(a.reason))
@@ -3041,6 +3058,10 @@ function renderSessionPendingDesktop() {
   const box = $('session-pending')
   if (!box) return
   const sessionId = state.current
+  // Other sessions still need their alerts while this one is on screen.
+  $('notif-stack')?.querySelectorAll('[data-pending-session]').forEach(card => {
+    card.toggleAttribute('data-in-session', !!sessionId && card.dataset.pendingSession === sessionId)
+  })
   const items = [
     ...state.approvals.filter(a => a.sessionId === sessionId).map(a => ({ kind: 'approval', item: a })),
     ...state.questions.filter(q => q.sessionId === sessionId).map(q => ({ kind: 'question', item: q }))
@@ -3048,12 +3069,7 @@ function renderSessionPendingDesktop() {
   box.classList.toggle('hidden', !sessionId || !items.length)
   if (!sessionId || !items.length) { box.innerHTML = ''; return }
   box.innerHTML = `<div class="ds-session-pending-head"><span>${esc(t('ds.attention'))}</span><span>${items.length}</span></div><div class="ds-session-pending-list">${items.map(({ kind, item }) => {
-    if (kind === 'approval') return `<article class="ds-notif-card" data-session-approval="${esc(item.approvalId)}">${window.DshSessionDeck?.approvalHtml(item, desktopApprovalDetail(item)) || `
-      <div class="ds-notif-head">🔐 ${t('ds.approvalTitle')}</div>
-      <div class="ds-notif-title">${esc(item.toolName || t('ds.toolDefault'))}</div>
-      <div class="ds-notif-body">${esc(desktopApprovalDetail(item))}</div>
-      <div class="ds-notif-actions"><button type="button" class="ds-btn allow" data-session-approve="1">${t('ds.allow')}</button><button type="button" class="ds-btn reject" data-session-approve="0">${t('ds.reject')}</button></div>
-    `}</article>`
+    if (kind === 'approval') return `<article class="ds-notif-card" data-session-approval="${esc(item.approvalId)}">${approvalCard(item, 'session')}</article>`
     return `<button type="button" class="ds-notif-card question" data-session-question="${esc(item.rpcId)}" aria-haspopup="dialog">
       <span class="ds-question-card-head"><span class="ds-notif-head">❓ ${esc(item.questions?.[0]?.header || t('ds.questionNotify'))}</span><span class="ds-btn">${t('ds.submit')}</span></span>
       <span class="ds-question-summary">${esc(questionSummary(item))}</span>
@@ -3097,6 +3113,7 @@ function collectApprovalEvent(sessionId, event) {
 function collectApprovalFrame(frame) {
   ensureApprovalRecords()
   if (!window.DshApprovalRecords?.fromFrame(state.approvalRecords, frame)) return false
+  if (frame.type === 'approval/resolved' && state.current && (!frame.sessionId || frame.sessionId === state.current)) renderHistory(false, 'fixed')
   saveApprovalRecords()
   renderApprovalRecordsDesktop()
   return true
@@ -3123,21 +3140,14 @@ function renderNotifStack() {
   stack.innerHTML = items.map(it => {
     if (it.kind === 'approval') {
       const a = it.a
-      const reason = desktopApprovalDetail(a)
-      return `<div class="ds-notif-card" data-approval="${esc(a.approvalId)}" tabindex="0">
-        <div class="ds-notif-head">🔐 ${t('ds.approvalTitle')} · ${esc(serverLabel())} · ${fmtTime(a.time || Date.now())}</div>
-        <div class="ds-notif-title">${esc(a.toolName || t('ds.toolDefault'))}</div>
-        <div class="ds-notif-body">${esc(reason.slice(0, 500))}</div>
-        <div class="ds-notif-actions">
-          <button class="ds-btn allow" data-approve="1">${t('ds.allow')}</button>
-          <button class="ds-btn reject" data-approve="0">${t('ds.reject')}</button>
-          <button class="ds-btn" data-ignore-approval>${t('ds.ignore')}</button>
-        </div>
+      return `<div class="ds-notif-card" data-approval="${esc(a.approvalId)}" data-pending-session="${esc(a.sessionId)}" tabindex="0">
+        ${approvalCard(a, 'pending')}
+        <button class="ds-btn" data-ignore-approval>${t('ds.ignore')}</button>
       </div>`
     }
     const q = it.q
     const text = q.questions?.map(x => x.question).join(' / ') || ''
-    return `<div class="ds-notif-card question" data-question="${esc(q.rpcId)}" tabindex="0">
+    return `<div class="ds-notif-card question" data-question="${esc(q.rpcId)}" data-pending-session="${esc(q.sessionId)}" tabindex="0">
       <div class="ds-notif-head">❓ ${t('ds.questionNotify')} · ${esc(serverLabel())} · ${fmtTime(q.time || Date.now())}</div>
       <div class="ds-notif-title">${esc(text.slice(0, 120))}</div>
       <div class="ds-notif-actions">
@@ -3166,6 +3176,8 @@ async function approveApproval(id, allow) {
   state.approvals = state.approvals.filter(x => x.rpcId !== a.rpcId)
   renderNotifStack()
   const restoreCard = () => {
+    // A new host owns a different request set, even when its approval IDs coincide.
+    if (approveApproval.inFlight !== inFlight) return
     if (!state.approvals.some(x => x.rpcId === a.rpcId)) state.approvals = [a, ...state.approvals]
     renderNotifStack()
   }
@@ -3271,7 +3283,6 @@ let quoteSelectionButton = null
 let planReviewController = null
 let planReviewHost = null
 let turnDiffController = null
-let turnDiffRoot = null
 
 function bcEnglish() { return I18N.lang === 'en' }
 function bcText(zh, en) { return bcEnglish() ? en : zh }
@@ -3613,17 +3624,6 @@ function turnDiffEnabled() {
   return LS.get('turnDiffEnabled', '0') === '1'
 }
 
-function turnDiffHtmlFor(entry) {
-  if (!turnDiffController || !turnDiffController.isEnabled()) return ''
-  if (entry?.event?.type !== 'turn/end') return ''
-  const turnNumber = Number(entry.event?.data?.turn)
-  if (!Number.isSafeInteger(turnNumber) || turnNumber < 1) return ''
-  const full = turnDiffController.view()
-  const turns = full.turns.filter(turn => turn.turn === turnNumber)
-  if (!turns.length) return ''
-  return `<div class="dr-diff-turn-slot" data-turn="${turnNumber}">${window.DshTurnDiff.viewHtml({ ...full, turns })}</div>`
-}
-
 async function fetchHostChangesJson(path, query) {
   const url = new URL(apiUrl(path), location.href)
   for (const [key, value] of Object.entries(query || {})) url.searchParams.set(key, String(value))
@@ -3636,36 +3636,6 @@ async function fetchHostChangesJson(path, query) {
   let data = null
   try { data = await res.json() } catch {}
   return { ok: res.ok, status: res.status, data }
-}
-
-let turnDiffActionsBound = false
-function bindTurnDiffActions() {
-  if (turnDiffActionsBound || !turnDiffController) return
-  const container = $('history')
-  if (!container) return
-  turnDiffActionsBound = true
-  container.addEventListener('click', event => {
-    const button = event.target?.closest?.('[data-dr-diff-action]')
-    if (!button || button.disabled) return
-    const action = button.dataset?.drDiffAction || ''
-    const turn = Number(button.dataset?.drDiffTurn)
-    const index = Number(button.dataset?.drDiffFile)
-    const delivery = Number(button.dataset?.drDiffDelivery)
-    const run = {
-      toggle: () => turnDiffController.toggleTurn(turn),
-      file: () => turnDiffController.selectFile(turn, index),
-      delivery: () => { turnDiffController.openDelivery(turn, delivery); return true },
-      'retry-summary': () => turnDiffController.retrySummary(turn),
-      'retry-diff': () => turnDiffController.retryDiff(turn, index),
-    }[action]
-    if (!run) return
-    const finish = () => { if (state.current) renderHistory(false, 'keep') }
-    try {
-      const result = run()
-      if (result && typeof result.then === 'function') result.then(finish, finish)
-      else finish()
-    } catch { finish() }
-  })
 }
 
 function initReviewFeatures() {
@@ -3694,25 +3664,22 @@ function initReviewFeatures() {
     }
   }
   if (window.DshTurnDiff && !turnDiffController) {
-    turnDiffRoot = document.createElement('div')
-    turnDiffRoot.hidden = true
     turnDiffController = window.DshTurnDiff.create({
       state: {
         sessionId: () => state.current,
         entries: sessionId => state.current === sessionId ? state.history.visible : [],
       },
       fetchJson: fetchHostChangesJson,
-      dom: { root: turnDiffRoot },
       layout: 'desktop',
       enabled: turnDiffEnabled,
-      onOpenFile: ({ path }) => {
-        const name = String(path || '').split(/[\\/]/).pop() || ''
-        if (path && name) openFsPreview(path, name)
-      },
+      chatFiles: true,
       notify: (message, kind) => { if (message) toast(message, kind === 'err' ? 'err' : '') },
     })
     turnDiffController.setEnabled(turnDiffEnabled())
-    bindTurnDiffActions()
+    window.DshTurnDiff.bind($('history'), turnDiffController, () => {
+      const toggle = $('opt-turn-diff')
+      if (toggle && !toggle.checked) toggle.click()
+    })
   }
   initTurnDiffSetting()
 }
@@ -4579,8 +4546,7 @@ function renderOverviewDesktop() {
   $('ds-overview-attention-list').innerHTML = pending.length ? pending.map(({ kind, item }) => {
     const title = sessionLabelOf(state.byId.get(item.sessionId))
     if (kind === 'approval') return `<div class="ds-overview-attention-item" data-ds-overview-approval="${esc(item.approvalId)}">
-      <span class="ds-overview-mark">⌁</span><span class="ds-overview-copy"><span class="ds-overview-item-title">${esc(item.toolName || t('ds.toolDefault'))}</span><span class="ds-overview-item-desc">${esc(desktopApprovalDetail(item))} · ${esc(title)}</span></span>
-      <span class="ds-overview-actions"><button class="ds-btn allow" data-ds-overview-approve="1">${t('ds.allow')}</button><button class="ds-btn reject" data-ds-overview-approve="0">${t('ds.reject')}</button></span>
+      ${approvalCard(item, 'desktop')}
     </div>`
     return `<button type="button" class="ds-overview-attention-item question" data-ds-overview-question="${esc(item.rpcId)}">
       <span class="ds-overview-mark">?</span><span class="ds-overview-copy"><span class="ds-overview-item-title">${esc(item.questions?.[0]?.question || t('ds.questionNotify'))}</span><span class="ds-overview-item-desc">${esc(title)}</span></span><span class="ds-overview-arrow">›</span>
@@ -5097,6 +5063,21 @@ function mountWorkflowDesktop() {
     },
     command:runSlashCommand,send:sendMessage,refresh:refreshSessions,retry:()=>{openStreams(true);startOverviewDetection(true);void refreshSessions()},
     operations:()=>{const connection=captureConnection();return {url:apiUrl,headers:{authorization:'Bearer '+connection.token},valid:connection.valid}},
+    importTree: tree=>{
+      if(!state.server&&globalThis.DshWebSession?.handle===state.token)state.treeOrigin=tree.host
+      const current=currentServerEntry()
+      if(current)current.connectedTreeHost=tree.host
+      if(globalThis.DshAccountTree?.mergeRoutes(state,tree,newServerId)){
+        saveServers()
+        renderServers()
+      }
+    },
+    selectTreeHost: host=>{
+      if(state.treeOrigin===host.id&&globalThis.DshWebSession)return location.reload()
+      const entry=state.servers.find(s=>s.treeHost===host.id||s.connectedTreeHost===host.id||s.pairing?.id===host.id)
+      if(entry)switchGroup(entry.group)
+      else toast('此主机没有已验证的可用地址，请通过局域网连接或配置加密配对。','err')
+    },
     relay:()=>{const connection=captureConnection();return {url:()=>apiUrl('/admin/api/relay'),headers:{authorization:'Bearer '+connection.token},valid:connection.valid,connected:!!connection.token}},
     discover:()=>{if(confirm('登记当前绑定目录下的子目录为工作区？'))void refreshWorkbench({discover:true})},
     files:()=>{const cwd=sessionCwd(state.byId.get(state.current));if(!cwd)return toast('当前会话没有工作目录','err');state.fs.loaded=true;showView('view-files');void loadFs(cwd,true)},
@@ -5105,7 +5086,7 @@ function mountWorkflowDesktop() {
     clearApprovalRecords: resetApprovalRecords,
     clear:async kind=>{
       const en=window.I18N?.lang==='en'
-      const messages={history:en?'Clear cached history? Host records will be kept.':'清除本机历史缓存？主机记录保留。',images:en?'Clear cached images? Images will download again when viewed.':'清除本机图片缓存？再次查看时会重新下载。',caches:en?'Clear history and image caches? Connections and preferences will be kept.':'清除本机历史和图片缓存？保留连接、凭证与偏好设置。',connection:en?'Remove this connection, credential and its caches?':'移除当前地址、保存的凭证及其缓存？其他连接条目保留。',all:en?'Clear all local Remote settings, credentials and caches?':'清除本机全部 Remote 配置、凭证与缓存？主机数据保留。'}
+      const messages={history:en?'Clear cached history? Host records will be kept.':'清除本机历史缓存？主机记录保留。',images:en?'Clear cached images? Images will download again when viewed.':'清除本机图片缓存？再次查看时会重新下载。',caches:en?'Clear history and image caches? Connections and preferences will be kept.':'清除本机历史和图片缓存？保留连接、凭证与偏好设置。',connection:en?'Remove this connection, credential and its caches?':'移除当前地址、保存的凭证及其缓存？其他连接条目保留。',all:en?'Clear all local Remote settings, skins, credentials and caches?':'清除本机全部 Remote 配置、自定义皮肤、凭证与缓存？主机数据保留。'}
       const text=messages[kind]
       if(!confirm(text))return
       clearTimeout(scheduleHistoryCacheSave._t)
@@ -5124,7 +5105,10 @@ function mountWorkflowDesktop() {
       if(kind!=='images')results.push(await window.DshHistory.cacheClear())
       if(kind!=='images')results.push(clearAllSessionCaches())
       if(kind!=='history')results.push(await window.DshImageCache.clear())
-      if(kind==='all'){window.DshWorkflow.clearStorage();location.reload()}
+      if(kind==='all'){
+        if (await window.DshWorkflow.clearStorage() === false) window.alert(en ? 'Could not clear the local skin library.' : '本地皮肤库未能清除。')
+        location.reload()
+      }
       else if(results.includes(false))toast(en?'Some caches could not be cleared. Retry shortly.':'部分缓存未能清除，请稍后重试。','err')
       else toast(en?'Cache cleared':'缓存已清除','ok')
     },
@@ -5144,7 +5128,7 @@ globalThis.DshApprovalSummary?.mount({ capture: captureConnection, items: () => 
   headers: connection => ({ authorization: 'Bearer ' + connection.token, ...clientIdHeaders() }) })
 globalThis.DshCacheUpgrade?.mount({
   scopes:()=>state.servers.map(server=>historyCacheScope(server.url,serverToken(server))),
-  safe:()=>!state.current&&!state.approvals.length&&!state.questions.length
+  safe:()=>!window.DSHTheme?.isPicking?.()&&!state.current&&!state.approvals.length&&!state.questions.length
     &&![...document.querySelectorAll('textarea,input:not([type="checkbox"]):not([type="radio"])')].some(input=>input.getBoundingClientRect().width&&input.value)
     &&!document.querySelector('[data-transfer-id]')&&!state.sessions.some(session=>session.running)
 })

@@ -51,6 +51,16 @@ function encodeQr(state, token, addresses, excluded, download, tracking, session
     url.searchParams.set('pairSession', session)
     payload = url.href
   }
+  if (state.personalPair) {
+    const { id, ticket, host, pin } = state.personalPair
+    const url = new URL(payload)
+    url.searchParams.delete('token')
+    url.searchParams.set('hostId', host)
+    url.searchParams.set('device', id)
+    url.searchParams.set('ticket', ticket)
+    url.searchParams.set('pin', pin)
+    payload = url.href
+  }
   if (state.encryptedPair) {
     const p = state.encryptedPair
     // No ordinary token or server parameters. Older clients must reject this QR.
@@ -270,6 +280,73 @@ async function relayAdministration(input, proxyGateway) {
   return view
 }
 
+// The desktop acts as the local owner. Signed controller traffic and encrypted
+// replication stay on the gateway. A normal refresh never returns a credential.
+async function ownerTree(input, proxyGateway) {
+  const fields = new Map([
+    ['sync', []], ['create', ['name', 'wallet', 'cloud']], ['prepare', ['name']],
+    ['approve', ['request']], ['accept', ['response']],
+    ['pairStatus', ['id']], ['decidePair', ['id', 'device', 'role']], ['setRole', ['id', 'role']], ['invite', []], ['backup', []],
+    ['rename', ['name']], ['cloud', ['enabled']], ['revoke', ['id']],
+    ['refresh', []], ['buy', ['targets', 'need']], ['cancel', []], ['check', ['trade']],
+  ])
+  const action = input.operation
+  if (!fields.has(action)) failure('INVALID_ACTION')
+  if (!['sync', 'refresh', 'pairStatus'].includes(action)) confirmed(input)
+  const payload = { action }
+  for (const key of fields.get(action)) {
+    const value = input[key]
+    if (value === undefined && action === 'create') continue
+    if (key === 'targets') {
+      if (!Array.isArray(value) || !value.length || value.length > 48) failure('INVALID_TARGET')
+      payload.targets = value.map(item => {
+        if (typeof item?.id !== 'string' || !Number.isInteger(item.count) || item.count < 1 || item.count > 3) failure('INVALID_TARGET')
+        return { id: item.id, count: item.count }
+      })
+    } else {
+      if (key === 'need' ? !Number.isInteger(value) || value < 0 || value > 3 :
+          ['cloud', 'enabled'].includes(key) ? typeof value !== 'boolean' : typeof value !== 'string') failure('INVALID_ACTION')
+      payload[key] = value
+    }
+  }
+  const body = JSON.stringify(payload)
+  if (Buffer.byteLength(body) > 350000) failure('INVALID_ACTION')
+  const result = await proxyGateway('/admin/api/tree', 'POST', body)
+  if (result?.status === 404 || result?.status === 405) failure('TREE_UNSUPPORTED', 409)
+  const v = result?.json
+  if (result?.status !== 200 || !v) {
+    const code = v?.code || v?.error
+    failure(/^[A-Z_]{2,48}$/.test(code || '') ? code : 'GATEWAY_UNAVAILABLE', result?.status || 503)
+  }
+  if (action === 'pairStatus' || action === 'decidePair') {
+    const { id, device, status, name, known, role, join } = v
+    if (id !== input.id || !['ready','waiting','denied','joining','approved','received'].includes(status)) failure('INVALID_TREE')
+    return { pair: { id, device, status, name: label(name), known, role, join } }
+  }
+  const output = new Map([['invite', 'code'], ['backup', 'wallet'], ['prepare', 'request'], ['approve', 'response']]).get(action)
+  if (output) {
+    if (typeof v[output] !== 'string' || !v[output] || (action === 'invite' && !/^\d{12}$/.test(v.code))) failure('INVALID_TREE')
+    return { result: v[output] }
+  }
+  if (v.configured === false) return { tree: { configured: false } }
+  if (!v.configured || !v.billing || !Array.isArray(v.hosts) || !Array.isArray(v.devices)) failure('INVALID_TREE')
+  const { known, closed, available, error, orders, waiting, hosts } = v.billing
+  const url = waiting?.url
+  if (url && !/^https:\/\/ifdian\.net\/order\/create\?/.test(url)) failure('INVALID_TREE')
+  return { tree: {
+    configured: true, account: v.account, host: v.host, cloud: v.cloud,
+    devices: v.devices.map(({ id, name, role, scope }) => ({ id, name, role, scope })),
+    hosts: v.hosts.map(({ id, name, urls, cloud }) => ({ id, name, urls, cloud })),
+    billing: {
+      known, closed, available, error,
+      waiting: waiting && { count: waiting.count, paid: waiting.paid, ids: waiting.ids, url },
+      orders: rows(orders).map(({ trade, units }) => ({ trade, units })),
+      hosts: rows(hosts).map(({ id, legacy, count, capacity, expiresAt, pending }) =>
+        ({ id, legacy, count, capacity, expiresAt, pending })),
+    },
+  } }
+}
+
 export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, gatewayRunning, portConfig, configureGatewayPort,
   pluginVersion, sponsor = createDesktopSponsor({ proxyGateway }) }) {
   let creating = false
@@ -277,6 +354,10 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
   return async (input, { local = false } = {}) => {
     const { action } = input || {}
     if (typeof action !== 'string') failure('INVALID_ACTION')
+    if (action === 'ownerTree') {
+      if (!local) failure('FORBIDDEN', 403)
+      return ownerTree(input, proxyGateway)
+    }
     if (['quickStart', 'quickStop', 'quickPair', 'quickForget'].includes(action)) {
       if (!local) failure('FORBIDDEN', 403)
       if (action === 'quickStart') {
@@ -306,6 +387,14 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
       'createEncrypted', 'revokeEncrypted', 'rotateIdentity'].includes(action)) {
       if (!local) failure('FORBIDDEN', 403)
       return relayAdministration(input, proxyGateway)
+    }
+    if (action === 'sessionCreations') {
+      if (!local) failure('FORBIDDEN', 403)
+      const result = await proxyGateway('/admin/api/session-creations', 'GET', '')
+      if (result?.status !== 200 || !result.json?.ok) failure('GATEWAY_UNAVAILABLE', 503)
+      return { sessions: rows(result.json.sessions).slice(-128)
+        .filter(row => typeof row?.sessionId === 'string' && typeof row.workspaceId === 'string')
+        .map(({ sessionId, workspaceId }) => ({ sessionId, workspaceId })) }
     }
     if (action === 'usage') {
       const result = await proxyGateway('/admin/api/usage', 'GET', '')
@@ -381,7 +470,9 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
     }
     const keyRequest = ['copyAccess', 'keyMode', 'rotateShared', 'createKey', 'keyNote', 'keyAccess', 'rotateKey', 'revokeKey'].includes(action)
     if (keyRequest && !local) failure('FORBIDDEN', 403)
-    if (!keyRequest && !['summary', 'pair', 'download', 'rename', 'disconnect'].includes(action)) failure('INVALID_ACTION')
+    const records = ['accessLog', 'noteAccess', 'kickAccess'].includes(action)
+    if (records && !local) failure('FORBIDDEN', 403)
+    if (!keyRequest && !records && !['summary', 'pair', 'download', 'rename', 'disconnect'].includes(action)) failure('INVALID_ACTION')
     const config = portConfig?.()
     const settings = { local, configuredPort: config?.port, portLocked: !local || !config || config.locked }
     const [response, relay] = await Promise.all([
@@ -396,6 +487,26 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
         ...versionView(health, pluginVersion), application: sponsor.summary() }
     }
     if (keyRequest) return keyAction(input, state, proxyGateway)
+    if (records) {
+      const entries = rows(state.devices).filter(d => typeof d.id === 'string' && d.id)
+      if (action === 'accessLog') return { entries: entries.map(d => ({
+        id: d.id, ip: label(d.ip), note: label(d.note), kind: label(d.kind), online: !!d.online,
+        lastSeen: Number(d.lastSeen) || 0, requests: Number(d.requests) || 0,
+        failures: Number(d.authFailures) || 0, ua: typeof d.ua === 'string' ? d.ua.slice(0, 400) : '',
+        mux: !!d.channels?.mux, host: !!d.channels?.host,
+      })) }
+      const item = entries.find(d => d.id === input.id)
+      if (!item) failure('DEVICE_NOT_FOUND', 409)
+      const kick = action === 'kickAccess'
+      if (kick) {
+        confirmed(input)
+        if (!item.online || item.kind === 'admin') failure('FORBIDDEN', 403)
+      } else if (typeof input.name !== 'string') failure('INVALID_NAME')
+      const result = await proxyGateway(kick ? '/admin/api/kick' : '/admin/api/note', 'POST',
+        JSON.stringify(kick ? { ip: item.id } : { id: item.id, ip: item.ip, name: input.name.trim().slice(0, 40) }))
+      if (result?.status !== 200) failure('DEVICE_UPDATE_FAILED', 502)
+      return {}
+    }
     const session = typeof input.session === 'string' && /^[a-f0-9]{32}$/.test(input.session) ? input.session : ''
     const devices = phoneList(state, session)
     if (action === 'rename' || action === 'disconnect') {
@@ -419,9 +530,11 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
           platform: label(state.platform), mux: !!state.events?.mux?.connected, host: !!state.events?.host?.connected },
         running: true, hostname: label(state.hostname), host: label(state.host), port: Number(state.port),
         quickPair: state.capabilities?.pairingSession === 1,
+        personalPair: local && state.capabilities?.personalPair === 1,
         ...(local ? { cloudflare: quickView(state.cloudflare) } : {}),
         localOnly: loopback(state.host), ips, devices, dedicated, upstream: state.upstream?.reachable,
         keys: dedicated ? rows(state.deviceKeys.entries).map(keyView) : [],
+        ...(local && !dedicated ? { inactiveKeys: rows(state.deviceKeys?.entries).map(keyView) } : {}),
         relay: relayView(relay?.json, local, tracking), application: sponsor.summary(),
       }
     }
@@ -439,6 +552,17 @@ export function createPhoneSettings({ proxyGateway, startGateway, stopGateway, g
       return { matrix: encodeQr(state, '', [ip], [], true), ips: addresses, downloadHost: ip }
     }
     if (dedicated !== input.dedicated) failure('MODE_CHANGED', 409)
+    if (input.personal === true) {
+      if (!local || state.capabilities?.personalPair !== 1) failure('FORBIDDEN', 403)
+      const lan = addresses.filter(ip => ipv4(ip) && /^(?:192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip))
+      if (!lan.length) failure('NO_ADDRESS', 409)
+      const result = await proxyGateway('/admin/api/tree', 'POST', JSON.stringify({ action: 'beginPair' }))
+      const pair = result?.json
+      if (result?.status !== 200 || !/^[\w-]{22}$/.test(pair?.id) || !/^[\w-]{43}$/.test(pair.ticket) ||
+          !/^[a-f0-9]{32}$/.test(pair.host) || !/^[\w-]{87}$/.test(pair.pin)) failure('TREE_UNSUPPORTED', 409)
+      return { matrix: encodeQr({ ...state, personalPair: pair }, '', lan, excluded, false, tracking, session),
+        ips: addresses, pairId: pair.id, relayUrl: publicOrigin(state.pairingRelay?.publicUrl) }
+    }
     let token = state.token, keyId = '', remaining = 0
     if (dedicated) {
       let key = rows(state.deviceKeys.entries).find(k => k.id === input.keyId)

@@ -32,6 +32,12 @@ window.__ModuleLoader__.load({
       var saved = null
       try { saved = localStorage.getItem('dshTheme') } catch (_) {}
       if (PLUGIN_THEMES.indexOf(saved) >= 0) return saved
+      if (saved && saved.indexOf('custom:') === 0) {
+        try {
+          var first = JSON.parse(localStorage.getItem('dshSkinFirst'))
+          if (first && 'custom:' + first.id === saved) return first.mode === 'light' ? 'light' : 'default'
+        } catch (_) {}
+      }
       return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'default'
     }
 
@@ -42,11 +48,12 @@ window.__ModuleLoader__.load({
       React.useEffect(function () {
         var mq = window.matchMedia('(prefers-color-scheme: light)')
         function sync() { setTheme(currentPluginTheme()) }
-        function onStorage(e) { if (!e || e.key === 'dshTheme') sync() }
+        function onStorage(e) { if (!e || e.key === 'dshTheme' || e.key === 'dshSkinFirst') sync() }
         function onMessage(e) {
           var d = e.data
           if (e.origin !== location.origin || !d || d.source !== 'dsh-remote-theme' || d.type !== 'change') return
           if (PLUGIN_THEMES.indexOf(d.theme) >= 0) setTheme(d.theme)
+          else sync()
         }
         window.addEventListener('storage', onStorage)
         window.addEventListener('message', onMessage)
@@ -90,6 +97,11 @@ window.__ModuleLoader__.load({
         --ok:light-dark(#0c7653,#66d9ae);--warn:light-dark(#9a5204,#ffc16f);--red:light-dark(#b0323d,#ff959b);
         font:inherit;font-size:14px;line-height:1.5;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;
         color:var(--dsw-alias-label-primary,inherit);-webkit-app-region:no-drag;container-type:inline-size;padding:0 0 8px}
+      .dsr-phone .owner-code {font:600 clamp(18px,6cqi,26px) monospace;letter-spacing:.08em;user-select:all;text-align:center}
+      .eg,.doctor-overlay {--dsr-line:var(--dsw-alias-border-secondary,#8885);--dsr-panel:Canvas;--dsr-panel-2:var(--dsw-alias-interactive-bg-hover,#8192ac12);--dsr-text:CanvasText;--dsr-muted:var(--dsw-alias-label-secondary,GrayText);--dsr-accent:var(--dsw-alias-state-business-primary,#3169df);--dsr-bg:Canvas;--dsr-danger:light-dark(#b0323d,#ff959b);-webkit-app-region:no-drag}
+      .eg :is(button,select,input,textarea),.doctor-overlay :is(button,select,input,textarea) {font:inherit}
+      .dsr-phone .box.owner-host {padding:12px}
+      .dsr-phone a {color:var(--blue);text-decoration:underline}
       .dsr-phone * {box-sizing:border-box}
       .dsr-phone :is(button,input,select,textarea) {font:inherit;color:inherit;background:transparent;letter-spacing:normal}
       .dsr-phone :is(input,select,textarea) {padding:9px 11px;border-radius:9px;border:1px solid var(--edge);width:100%;min-width:0;user-select:text}
@@ -214,6 +226,14 @@ window.__ModuleLoader__.load({
     }
 
     const errors = {
+      TREE_UNSUPPORTED: '当前网关不支持设备树，请在网关与版本中更新或重启。', INVALID_TREE: '无法核对设备树，请检查请求或回执并重试。',
+      TREE_DAMAGED: '本机设备树无法读取，已停止写入，请保留原文件。', INVALID_WALLET: '原办理凭证格式不正确。',
+      ACCOUNT_MISMATCH: '设备树不属于此账户，已停止合并。', EXPIRED: '加入请求已过期，请在新电脑重新生成。', ALREADY_LINKED: '这台电脑已加入设备树，请同步设备。',
+      TREE_FULL: '设备树已满。', TERM_LIMIT: '每台主机最多 3 期，含在用及排队期数。', PURCHASE_PENDING: '上次办理尚未结束，请先核单。',
+      QUOTE_CHANGED: '可用期数已变化，请刷新后重新确认。', TARGET_OFFLINE_ONLY: '请在目标电脑启用云同步。', OLD_PLAN: '原套餐请从原申请续费。',
+      CLOUD_UNAVAILABLE: '暂时无法核单，请稍后刷新，不要重复付款。', ORDER_REVIEW: '请核对付款账号、订单号和专属留言。',
+      SERVER_UPDATE_REQUIRED: '中转服务暂不支持自动绑定。', SALES_CLOSED: '已停止新购买和激活。', INSUFFICIENT_TERMS: '可分配期数不足，请刷新权益。',
+      MODULE_UNAVAILABLE: '无法加载随插件安装的管理组件，请重新打开设置或检查插件版本。',
       HOST_APPLICATION_UNAVAILABLE: '这台主机没有可关联的自助申请。试用或人工开通的资格可在消息与反馈中联系运营。',
       HOST_PROOF_INVALID: '主机绑定已变化，请核对当前中转服务。', HOST_BILLING_UNAVAILABLE: '暂时无法通过主机办理，请检查网关版本和网络，或恢复原申请。',
       HOST_SESSION_EXPIRED: '本次续费授权已过期，请重新通过主机进入。已生成的订单仍可找回。',
@@ -315,6 +335,119 @@ window.__ModuleLoader__.load({
         throw e
       } finally { clearTimeout(timer) }
     }
+    // Load only bundled, same-origin components, on demand. The host settings
+    // section owns navigation and authentication, including in the More dialog.
+    const components = new Map()
+    function bundled(file) {
+      if (components.has(file)) return components.get(file)
+      const promise = new Promise((resolve, reject) => {
+        const style = file.endsWith('.css')
+        const el = document.createElement(style ? 'link' : 'script')
+        if (style) { el.rel = 'stylesheet'; el.href = '/remote/' + file }
+        else el.src = '/remote/' + file
+        el.onload = () => resolve()
+        el.onerror = () => { components.delete(file); el.remove(); reject(Error('MODULE_UNAVAILABLE')) }
+        document.head.append(el)
+      })
+      components.set(file, promise)
+      return promise
+    }
+    function ProfileSkins() {
+      const [library, setLibrary] = React.useState(null)
+      const [pending, setPending] = React.useState(null)
+      const [busy, setBusy] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+      const job = React.useRef(null)
+      async function run(task) {
+        if (job.current) return
+        const controller = new AbortController()
+        job.current = controller
+        setBusy(true); setNotice('')
+        const request = async body => {
+          const res = await fetch('/remote/admin/api/skin-packages', { method: 'POST', credentials: 'same-origin',
+            cache: 'no-store', redirect: 'error', headers: { 'content-type': 'application/json', 'x-dsh-remote-client': 'settings' },
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]), body: JSON.stringify(body) })
+          if (!res.ok) throw Error(res.status === 409 ? '皮肤库已变化，请刷新后重新确认。' : res.status === 413 ? '已超出皮肤库容量限制。' : '无法读写当前配置的皮肤库。')
+          return res.json()
+        }
+        try { await task(request, controller.signal) }
+        catch (e) { if (!controller.signal.aborted) setNotice(e.message === 'MODULE_UNAVAILABLE' ? errors.MODULE_UNAVAILABLE : e.message) }
+        finally { if (job.current === controller) { setBusy(false); job.current = null } }
+      }
+      async function load(request, signal) {
+        await bundled('skins/custom/pack.js')
+        const list = await request({ action: 'list' })
+        if (!signal.aborted) { setLibrary(list); setPending(null) }
+      }
+      React.useEffect(() => {
+        run(load)
+        return () => { job.current?.abort(); job.current = null }
+      }, [])
+      const button = (text, onClick, className = '') => h('button', { type: 'button', disabled: busy, onClick, className }, text)
+      const download = (filename, content, type) => {
+        const link = document.createElement('a')
+        link.download = filename
+        link.href = URL.createObjectURL(new Blob([content], { type }))
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+      }
+      const inspect = e => {
+        const file = e.target.files?.[0]
+        e.target.value = ''
+        if (!file) return
+        setPending(null)
+        run(async (_, signal) => {
+          if (file.size > window.DshSkinPack.MAX_BYTES) throw Error('皮肤包最大 2 MiB。')
+          const text = await file.text()
+          if (signal.aborted) return
+          let skin
+          try { skin = window.DshSkinPack.parse(text) } catch { throw Error('文件未通过皮肤包格式检查。') }
+          setPending({ action: 'install', id: 'custom:' + skin.id, name: skin.name, text })
+        })
+      }
+      function save(action, id, text) {
+        run(async (request, signal) => {
+          await request({ action, id, text, revision: library.revision })
+          await load(request, signal)
+          if (!signal.aborted) setNotice('已保存，重新打开本机 Remote 网页后生效。')
+        })
+      }
+      function design(zip) {
+        run(async (_, signal) => {
+          const response = await fetch('/remote/skins/custom/skill.json', { cache: 'no-store', redirect: 'error', signal })
+          if (!response.ok) throw Error('无法读取皮肤设计说明。')
+          const data = await response.json()
+          if (zip && data.zip?.startsWith('UEsDB')) download('dsh-remote-skin.zip', Uint8Array.from(atob(data.zip), c => c.charCodeAt(0)), 'application/zip')
+          else if (!zip && data.prompt) {
+            await navigator.clipboard.writeText(data.prompt)
+            setNotice('已复制设计说明，可粘贴到自己的 AI 对话中。')
+          } else throw Error('无法读取皮肤设计说明。')
+        })
+      }
+      return div('stack', sub('管理当前 DSH 配置中的 Remote 网页皮肤。手机有独立的本地皮肤库，可导出后在手机导入。'),
+        div('line', button('刷新皮肤库', () => run(load)), button('复制 AI 设计说明', () => design(false)), button('导出设计技能', () => design(true))),
+        !!notice && h('div', { role: 'status', className: 'note' }, notice),
+        library && field('导入或更新皮肤', { type: 'file', accept: '.json,application/json', disabled: busy, onChange: inspect }),
+        pending && div('note stack', h('b', null, pending.name),
+          sub(pending.action === 'install' ? '导入并应用。同名 ID 更新会保留上一版。' : pending.action === 'remove' ? '删除此皮肤和保留的上一版。' : '恢复上一版皮肤。'),
+          div('line', button('取消', () => setPending(null)), button('确认' + ({ install: '导入', remove: '删除', rollback: '回滚' })[pending.action],
+            () => save(pending.action, pending.id, pending.text), pending.action === 'remove' ? 'danger' : 'primary'))),
+        library && !library.rows.length && sub('尚未导入自定义皮肤。'),
+        ...(library?.rows || []).map(row => {
+          let skin
+          try { skin = window.DshSkinPack.parse(row.current) } catch {}
+          const { id } = row, active = id === library.active
+          const name = skin?.name || id
+          return h('div', { className: 'box stack owner-host', key: id },
+            div('line', div('fill', h('b', null, name), skin && sub(' · v' + skin.revision)), active && status('已应用', 'online')),
+            skin && div('line', ...Object.entries(skin.colors).slice(0, 8).map(([key, color]) =>
+              h('span', { key, title: key, style: { background: color, width: 20, height: 20, borderRadius: 6, border: '1px solid var(--edge)' } }))),
+            div('line', skin && button(active ? '取消应用' : '应用', () => save(active ? 'deselect' : 'select', id)),
+              skin && button('导出', () => download(skin.id + '.dshskin.json', row.current, 'application/json')),
+              row.previous && button('回滚', () => setPending({ action: 'rollback', id, name })),
+              button('删除', () => setPending({ action: 'remove', id, name }), 'danger')))
+        }))
+    }
     function PhoneSettings(props) {
       const [state, update] = React.useState({ page: 'home', excluded: [], messages: [], form: {}, autoPair: !!props.autoPair })
       const current = React.useRef(state)
@@ -392,12 +525,17 @@ window.__ModuleLoader__.load({
           const ips = orderIPs([...(value.ips || []), ...extra])
           const disabled = value.running ? getExclusions({ ...value, ips }) : []
           const next = { data: value, excluded: disabled, manual: extra }
+          if (!value.running || !value.local || prev.data && (value.hostname !== prev.data.hostname || value.port !== prev.data.port || value.dedicated !== prev.data.dedicated)) {
+            next.secret = null
+            next.tree = null
+            next.records = null
+          }
           if (prev.quickCode && (value.cloudflare?.url !== prev.quickCode.url ||
               (value.cloudflare?.reached && !prev.data?.cloudflare?.reached))) next.quickCode = null
           if (value.cloudflare?.phase === 'failed') next.awaitQuick = false
           if (!value.running || !value.dedicated) next.lan = null
           if (prev.code && prev.code === scanned) {
-            const paired = !scanned.download && prev.page === 'pair' && scanned.session && value.devices?.find(d =>
+            const paired = !scanned.pairId && !scanned.download && prev.page === 'pair' && scanned.session && value.devices?.find(d =>
               d.online && (d.justPaired || scanned.reserved && scanned.keyId && d.keyId === scanned.keyId))
             if (paired && !document.hidden && scanned.until > Date.now()) {
               cancel('redraw')
@@ -414,7 +552,7 @@ window.__ModuleLoader__.load({
             if (reset || relayChanged || prev.code.ips.join() !== enabled.join() || prev.excluded.join() !== disabled.join()) {
               next.code = null
               next.info = '连接配置已变化，请重新显示二维码。'
-              if (!reset && !prev.code.download && !document.hidden) {
+              if (!reset && !prev.code.download && !prev.code.pairId && !document.hidden) {
                 // Retain the original deadline and key. A network change must
                 // never create a second credential or extend QR visibility.
                 next.info = '地址有变化，正在更新配对码…'
@@ -447,7 +585,7 @@ window.__ModuleLoader__.load({
         remember()
         props.actions.dismiss()
         const sync = () => {
-          if (document.hidden) { cancel('redraw'); change({ code: null, quickCode: null, awaitQuick: false, autoPair: false, payment: '', lan: null, confirm: null, activation: null }) }
+          if (document.hidden) { cancel('redraw'); cancel('panel'); change({ secret: null, ...(current.current.page === 'owner' ? { form: {}, tree: null, amounts: {} } : {}), code: null, quickCode: null, awaitQuick: false, autoPair: false, payment: '', lan: null, confirm: null, activation: null }) }
           else refresh(true)
         }
         sync()
@@ -475,8 +613,11 @@ window.__ModuleLoader__.load({
         if (!code) return
         const timer = setTimeout(() => change({ code: null, info: '已自动隐藏二维码。' }), Math.max(0, code.until - Date.now()))
         const watch = !code.download && setInterval(() => {
-          if (!document.hidden && current.current.code === code) refresh()
-        }, 1800)
+          if (!document.hidden && current.current.code === code) {
+            if (code.pairId) updatePersonalPair(code)
+            else refresh()
+          }
+        }, code.pairId ? 1100 : 1800)
         return () => { clearTimeout(timer); if (watch) clearInterval(watch) }
       }, [code])
       React.useEffect(() => {
@@ -501,8 +642,22 @@ window.__ModuleLoader__.load({
         if (page !== 'home' && data?.running) loadPanel(page)
         root.current?.querySelector('.top')?.scrollIntoView({ block: 'nearest' })
       }, [page])
+      React.useEffect(() => {
+        if (!state.secret) return
+        const timer = setTimeout(() => change({ secret: null }), Math.max(0, state.secret.until - Date.now()))
+        return () => clearTimeout(timer)
+      }, [state.secret])
+      React.useEffect(() => {
+        if (page !== 'owner' || !data?.local || !data.running) return
+        const timer = setInterval(() => {
+          if (current.current.page === 'owner' && current.current.data?.local && !document.hidden && !current.current.busy && !current.current.confirm)
+            treeRequest(current.current.tree?.billing?.waiting ? 'refresh' : 'sync')
+        }, state.tree?.billing?.waiting ? 15000 : 30000)
+        return () => clearInterval(timer)
+      }, [page, data?.local, data?.running, state.secret, !!state.tree?.billing?.waiting])
       function loadPanel(target) {
-        const action = { encrypted: 'relayDevices', usage: 'usage', lan: 'lan' }[target]
+        if (target === 'owner' && current.current.data?.local) return treeRequest('sync')
+        const action = { encrypted: 'relayDevices', usage: 'usage', lan: 'lan', records: 'accessLog' }[target]
         if (!action) return
         run('panel', action, {}, value => {
           if (target !== current.current.page) return
@@ -517,13 +672,13 @@ window.__ModuleLoader__.load({
       function go(target, patch = {}) {
         cancel('cloud'); cancel('redraw'); cancel('startup'); cancel('panel')
         if (application?.bound && !['plans', 'relay'].includes(target)) patch.application = data.application
-        change({ page: target, autoPair: false, error: '', info: '', cloudError: '', code: null, quickCode: null, awaitQuick: false, payment: '', messages: [], original: false,
+        change({ page: target, records: null, editing: null, secret: null, tree: null, amounts: {}, adding: false, autoPair: false, error: '', info: '', cloudError: '', code: null, quickCode: null, awaitQuick: false, payment: '', messages: [], original: false,
           form: {}, confirm: null, activation: null, startup: null, encrypted: null, usage: null, lan: null, parent: null, ...patch })
         if (target === 'gateway' && data.running) loadStartup()
         if (target === 'messages' && application?.id) refreshCloud()
         if (target === 'relay') {
           if (application?.id) refreshCloud()
-          else if (!data.relay?.configured) run('cloud', 'sponsor/config', {}, value => change({ config: value, cloudError: '' }))
+          else if (!data.local && !data.relay?.configured) run('cloud', 'sponsor/config', {}, value => change({ config: value, cloudError: '' }))
         }
       }
       function mutate(action, payload, done) {
@@ -604,6 +759,8 @@ window.__ModuleLoader__.load({
         }
         go('pair')
         if (!addresses.length || data.localOnly) return
+        if (data.personalPair && addresses.some(ip => /^(?:192\.168\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(ip)))
+          return showCode({ personal: true })
         if (data.dedicated && !data.quickPair) return
         showCode({ reserve: data.dedicated })
       }
@@ -624,8 +781,34 @@ window.__ModuleLoader__.load({
         mutate(kind, { dedicated: data.dedicated, excluded, manual, tracking, session, ...options }, result => {
           const until = start + Math.min(120000, result.remaining || 120000)
           if (!document.hidden && current.current.page === kind && until > Date.now())
-            change({ code: { ...result, download, tracking, session, until }, form: {} })
+            change({ code: { ...result, download, tracking, session, until }, pair: null, form: {} })
         })
+      }
+      const roleName = { manager: '管理设备', personal: '普通设备', limited: '受限设备' }
+      function updatePersonalPair(qr, role) {
+        const action = role ? { operation: 'decidePair', device: current.current.pair?.device, role, confirm: true }
+          : { operation: 'pairStatus' }
+        run(role ? 'submit' : 'panel', 'ownerTree', { id: qr.pairId, ...action }, ({ pair }) => {
+          if (document.hidden || current.current.code !== qr || qr.until <= Date.now()) return
+          if (pair.status === 'received' || pair.status === 'denied') {
+            go('home', { info: pair.status === 'denied' ? '已拒绝这台设备。' : pair.name + ' 已获得授权，请在手机上查看会话加载结果。' })
+          } else change({ pair })
+        })
+      }
+      function personalApproval(pair) {
+        if (pair.status === 'joining') return div('hero stack', glyph('phone', 32), h('b', null, '请在管理手机上确认添加这台电脑'))
+        if (pair.status === 'approved') return div('hero stack', glyph('phone', 32), h('b', null, '已授权 ' + pair.name),
+          sub('等待手机取回连接信息。请保持手机联网。'))
+        const role = form.role || pair.role
+        return div('hero stack', glyph('phone', 32), h('b', null, pair.name + ' 请求连接'),
+          sub('请核对手机上显示的设备标识'), h('output', { className: 'owner-code' }, pair.device.slice(-6).toUpperCase()),
+          div('note stack', h('b', null, pair.join ? '将这台电脑加入手机的个人设备' : roleName[role]),
+            sub(pair.join ? '这台电脑将能管理个人设备和已购服务。' : role === 'manager' ? '可访问你的电脑、批准新设备、撤销授权和管理服务。' :
+              role === 'personal' ? '可访问你的个人电脑，不能管理其他设备。' : '仅可访问这台电脑。'),
+            !pair.known && !pair.join && h('details', null, h('summary', null, '更改权限'),
+              div('line', ...Object.keys(roleName).map(r => btn(roleName[r], () => change({ form: { role: r } }), role === r ? 'primary' : ''))))),
+          div('line', btn('拒绝', () => updatePersonalPair(code, 'deny')),
+            btn(pair.join ? '允许加入' : pair.known ? '允许连接' : '允许并设为' + roleName[role], () => updatePersonalPair(code, role), 'primary')))
       }
       function downloadApp() {
         go('download')
@@ -644,6 +827,145 @@ window.__ModuleLoader__.load({
           list.length > visible.length && h('button', { className: 'row', type: 'button', onClick: () => go('devices') },
             div('fill', '查看全部 ' + list.length + ' 台设备'), glyph('next', 14)))
       }
+      function treeRequest(operation, payload = {}, message = '') {
+        const read = operation === 'sync' || operation === 'refresh'
+        const started = Date.now()
+        run(read ? 'panel' : 'submit', 'ownerTree', { operation, confirm: !read, ...payload }, reply => {
+          const now = current.current
+          if (document.hidden || now.page !== 'owner' || !now.data?.local || !now.data.running) return
+          if (reply.result) {
+            const duration = operation === 'backup' ? 60000 : 600000
+            change({ secret: { type: operation, text: reply.result, until: started + duration }, form: {}, confirm: null, info: '' })
+          } else {
+            const reset = !read || now.tree?.account !== reply.tree.account
+            change({ tree: reply.tree, error: '', ...(reset ? { secret: null, confirm: null, form: {}, amounts: {}, info: message } : {}) })
+          }
+        })
+      }
+      function privateValue() {
+        const secret = state.secret
+        if (!secret) return null
+        const label = {
+          prepare: '新电脑请求', approve: '加入回执', backup: '办理凭证', key: '访问凭证',
+        }[secret.type]
+        const hint = {
+          prepare: '在已有电脑的「我的设备 → 添加电脑」粘贴，取得回执后在下方完成加入。请求有效期 10 分钟。',
+          approve: '把回执粘贴到发出请求的那台电脑，须在申请后 10 分钟内完成。',
+          backup: '请妥善保管，以便恢复已购买的服务。60 秒后自动隐藏。',
+          key: '仅供本人查看，60 秒后自动隐藏。',
+        }[secret.type]
+        return div('note stack', div('line', div('fill', h('b', null, label)), btn('隐藏', () => change({ secret: null }))),
+            h('textarea', { readOnly: true, rows: 3, value: secret.text, 'aria-label': label, onFocus: e => e.target.select() }),
+          sub(hint + ' 请勿向他人发送或截图。'),
+          btn('复制' + label, () => copy(secret.text, '已复制，使用后请清空剪贴板。'), '', 'copy'))
+      }
+      function treeInput(name, placeholder) {
+        return h('textarea', { value: form[name] || '', rows: 3, placeholder, 'aria-label': placeholder,
+          autoComplete: 'off', spellCheck: false, onChange: e => change({ form: { ...form, [name]: e.target.value }, confirm: null }) })
+      }
+      function owner() {
+        const tree = state.tree
+        if (!data.local) return div('note', '仅可在电脑本机管理个人设备。')
+        if (!tree) return error ? btn('重试', () => treeRequest('sync')) : sub('正在读取本机设备树…')
+        const name = form.name?.trim() || ''
+        const wallet = form.wallet?.trim() || ''
+        const nameField = input('name', '电脑名称', { maxLength: 64, placeholder: data.hostname || '默认使用本机名称' })
+        if (!tree.configured) return div('stack',
+          div('hero stack', glyph('phone', 32), h('b', null, '把手机加入我的设备'),
+            sub('扫码后在这里确认。首台手机默认可管理设备，云同步默认关闭。'),
+            btn('连接手机', connect, 'primary', 'qr')),
+          h('details', null, h('summary', null, '手动创建或恢复服务'),
+          div('stack',
+          privateValue(), nameField,
+          input('wallet', '原爱发电办理凭证（可选）', { type: 'password', autoComplete: 'off', placeholder: '在办理页买过服务请填入 dsw_…' }),
+          sub('开启云同步会自动核单，有订单时向中转备份加密设备树。'),
+          div('line', btn('创建我的设备树', () => treeRequest('create', { name, wallet }, '已创建，请点击「连接手机」。'), 'primary'),
+            btn('仅在本地创建', () => treeRequest('create', { name, cloud: false }, '已创建，可授权自己的手机。'), '', null, !!wallet)))),
+          h('details', { open: state.secret?.type === 'prepare' || undefined }, h('summary', null, '加入已有设备树'),
+            div('stack', sub('此电脑加入后可以管理账户和所有主机。仅在自己的电脑之间操作。'),
+              btn('生成请求', () => treeRequest('prepare', { name })),
+              treeInput('response', '在这里粘贴加入回执'),
+              btn('完成加入', () => treeRequest('accept', { response: form.response.trim() }, '本机已加入。'), 'primary', null, !form.response?.trim()))))
+        return div('stack', div('note stack',
+          div('line', div('fill', h('b', null, tree.cloud ? '我的设备 · 云同步已开启' : '我的设备 · 仅本地同步'), sub(tree.hosts.length + ' 台电脑 · ' + tree.devices.length + ' 台控制设备')),
+            btn('同步设备', () => treeRequest('sync'), 'quiet', 'refresh')),
+          sub('管理设备可添加电脑、批准新设备和分配服务。普通设备可访问自己的电脑。'),
+          div('line', btn('连接手机', connect, 'primary', 'qr'), btn('添加电脑', () => change({ adding: !state.adding, secret: null, confirm: null, form: {} }))),
+          state.adding && div('stack', treeInput('request', '粘贴新电脑生成的请求'),
+            verify('approve', '同意加入', '新电脑将有权管理整个账户。请确认它属于你。',
+              () => treeRequest('approve', { request: form.request.trim() }), !form.request?.trim()))),
+          privateValue(),
+          h('details', null, h('summary', null, '本机与同步设置'), div('stack', nameField,
+            btn('重命名本机', () => treeRequest('rename', { name }, '已更新电脑名称。'), '', null, !name),
+            verify('cloud', tree.cloud ? '关闭本机云同步' : '启用本机云同步',
+              tree.cloud ? '关闭后本机将停止自动核单和云端备份。' : '自动核单并在有订单时备份加密设备树。',
+              () => treeRequest('cloud', { enabled: !tree.cloud })),
+            verify('backup', '备份办理凭证', '凭证可管理已购服务，仅在安全的电脑上查看。', () => treeRequest('backup')))),
+          section('我的电脑', ...tree.hosts.map(host => h('div', { className: 'row', key: host.id },
+            glyph('gateway'), div('fill', host.name), sub(host.id === tree.host ? '这台电脑' : '已加入')))),
+          section('手机与浏览器', !tree.devices.length && div('row', sub('尚未授权手机或浏览器。')),
+            ...tree.devices.map(d => h('div', { className: 'row', key: d.id }, div('fill', d.name, sub(' · ' + d.id.slice(-6)),
+              h('details', null, h('summary', null, roleName[d.role] || '普通设备'),
+                ...Object.keys(roleName).filter(r => r !== d.role).map(r => verify(d.id + r, roleName[r],
+                  '确认调整 ' + d.name + ' 的权限？' + (r === 'limited' ? '仅允许访问这台电脑。' : '其他电脑同步后生效。'),
+                  () => treeRequest('setRole', { id: d.id, role: r }, '已更新权限。'))))),
+              verify('remove-' + d.id, '撤销', '本机立即拒绝访问，其他主机同步后生效。', () => treeRequest('revoke', { id: d.id }, '已撤销授权。'), false, 'danger')))),
+          h('details', null, h('summary', null, '服务与管理'), allocation(tree)))
+      }
+      function allocation(tree) {
+        const b = tree.billing, pending = b.waiting
+        const amounts = state.amounts || {}
+        const choices = tree.hosts.map(host => {
+          const grant = b.hosts.find(row => row.id === host.id)
+          const localOnly = host.id !== tree.host && host.cloud === false
+          const cap = !grant || grant.legacy || localOnly || !b.known || pending || b.closed ? 0 : grant.capacity
+          return { host, grant, localOnly, cap, count: Math.max(0, Math.min(cap, amounts[host.id] || 0)) }
+        })
+        const items = choices.filter(x => x.count)
+        const sum = items.reduce((n, x) => n + x.count, 0)
+        const need = Math.max(0, sum - b.available)
+        const targets = items.map(({ host, count }) => ({ id: host.id, count }))
+        const cost = n => '¥' + (n * 8.88).toFixed(2)
+        const update = (id, count) => change({ amounts: { ...amounts, [id]: count }, confirm: null })
+        const text = items.map(({host, count}) => host.name + ' 加 ' + (31 * count) + ' 天').join('，')
+        const trade = form.trade?.trim()
+        return div('stack',
+          div('line', div('fill', h('b', null, '主机与云中转')), btn('刷新权益', () => treeRequest('refresh'), 'quiet', 'refresh')),
+          sub('每期 ¥8.88，31 天。单台主机在用和排队合计最多 3 期。请勿超量购买或重复付款。'),
+          ...choices.map(({ host: hostRow, grant, localOnly, cap, count }) => {
+            const id = hostRow.id
+            const note = grant?.legacy ? '原套餐，请从云中转原申请续费' : grant?.pending ? '等待目标电脑上线激活' :
+              grant?.expiresAt ? when(grant.expiresAt) + ' 到期' : b.known ? '未开通' : '尚未核单'
+            return h('div', { className: 'box stack owner-host', key: id },
+              div('line', div('fill', h('b', null, hostRow.name + (tree.host === id ? ' · 本机' : '')), sub(note)),
+                cap > 0 && div('line', btn('−', () => update(id, count - 1), '', null, !count),
+                  h('span', null, count + ' 期'), btn('＋', () => update(id, count + 1), '', null, count >= cap))),
+              localOnly ? sub('请先在目标电脑启用云同步。') : b.known && !grant?.legacy && !!grant?.count &&
+                sub('已占 ' + grant.count + ' 期 · ' + (grant.capacity ? '还可加 ' + grant.capacity + ' 期' : '已达上限')),
+              h('details', null, h('summary', null, '连接地址 · ' + hostRow.urls.length),
+                ...hostRow.urls.map(url => h('div', { className: 'value', key: url }, url))))
+          }),
+          b.error && div('note alert', errors[b.error] || '核单暂未完成，请稍后刷新，切勿重复付款。'),
+          b.closed && sub('已停办新购买和激活，已开通的服务继续到期。'),
+          pending ? div('note stack',
+            h('b', null, (pending.paid ? '已收款，正在分配' : '待核单') + ' · ' + pending.ids.map(id => tree.hosts.find(x => x.id === id)?.name).join('、')),
+            sub('请保留爱发电预填的专属留言。付款后请勿重复支付，离线电脑上线后自动激活。'),
+            pending.url && !pending.paid && !b.closed && h('a', { target: '_blank', rel: 'noopener noreferrer', href: pending.url }, '前往爱发电 · ' + cost(pending.count)),
+            verify('cancel', '取消自动分配', '不取消平台订单，也不会退款。已到账的期数可以重新分配。', () => treeRequest('cancel'))) :
+            !b.closed && (b.known ? div('stack', sub('可分配 ' + b.available + ' 期 · 已选 ' + sum + ' 期' + (need ? ' · 补买 ' + need + ' 期' : '')),
+              need > 3 ? sub('每次最多补买 3 期，请减少所选期数。') :
+                verify('buy-' + JSON.stringify(targets) + '-' + need, need ? '购买并自动分配 · ' + cost(need) : '分配并激活',
+                  text + '。' + (need ? '请保留爱发电专属留言，切勿多买。' : '使用已有期数。') +
+                    '核单后自动绑定或续期，绑定后不能移机。开启本机云同步并备份加密设备树。',
+                  () => treeRequest('buy', { targets, need }, need ? '已生成专属链接。' : '已分配。'), !sum, 'primary')) :
+              btn('查看可用期数与办理', () => treeRequest('refresh'), 'primary')),
+          h('details', null, h('summary', null, '订单与退款'), div('stack',
+            ...b.orders.map(o => detail(o.trade, o.units + ' 期')),
+            input('trade', '爱发电订单号', { autoComplete: 'off' }),
+            btn('查单补发', () => treeRequest('check', { trade }, '已核对订单。'), '', null, !trade),
+            sub('未激活部分可由本人邮件申请按实付全退，人工核对。请勿发送密钥或验证码。'),
+            h('a', { href: 'mailto:2687104205@qq.com' }, '2687104205@qq.com'))))
+      }
       function home() {
         const ready = data.running
         const devices = data.devices || []
@@ -660,10 +982,11 @@ window.__ModuleLoader__.load({
             h(React.Fragment, null, sub('连接时会自动启动网关。'), btn('连接手机', connect, 'primary', 'qr'))) :
           devices.length ? devicesView(devices) :
           div('hero stack', div('line', glyph('wifi', 28), glyph('phone', 32)), h('b', null, '用手机连接这台电脑'),
-            sub('手机和电脑连到同一网络后，用 App 扫码即可。'),
+            sub('手机和电脑连到同一网络，用 App 扫码后在这里确认。'),
             btn('连接手机', connect, 'primary', 'qr')),
           ready && data.upstream === false && div('line note alert', div('fill', '网关正在等待 DSH 恢复连接。'), btn('查看连接诊断', () => go('doctor', { parent: 'home' }))),
           section('连接与服务',
+            data.local && row('key', '我的设备', '电脑与控制设备', () => go('owner'), '管理多台电脑和云中转期数'),
             row('gateway', '网关与版本', gatewayValue, openGateway),
             ready && row('wifi', '连接地址', data.localOnly ? '仅限本机' : '局域网 ' + addresses.length + ' 个' +
               (relay?.configured ? ' · 公网' + (relayPhase[relay.phase] || '已绑定') : ''), () => go('network')),
@@ -746,9 +1069,65 @@ window.__ModuleLoader__.load({
           active && btn(fixed ? '关闭本机入口' : '关闭临时隧道', () => mutate('quickStop', {}, result =>
             change({ data: { ...data, cloudflare: result.cloudflare }, quickCode: null, awaitQuick: false }))))
       }
+      async function openPackages(selected) {
+        if (!data.local) return
+        try {
+          await Promise.all([bundled('extension-grants.css'), bundled('extension-grants.js')])
+          if (!visible.current || !current.current.data?.local || page !== current.current.page || document.hidden) return
+          const request = body => fetch('/remote/admin/api/extension-grants', {
+            method: 'POST', cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+            headers: { 'content-type': 'application/json', 'x-dsh-remote-client': 'settings' },
+            signal: AbortSignal.timeout(30000),
+            body: JSON.stringify(selected ? { ...body, deviceId: selected.id } : body),
+          })
+          const grants = window.DshExtensionGrants
+          if (selected) grants.open(selected.note || selected.id, zh => zh, request)
+          else grants.openPackages(zh => zh, request)
+        } catch { fail(Error('MODULE_UNAVAILABLE')) }
+      }
+      async function openDiagnosis() {
+        try {
+          await Promise.all([bundled('doctor.css'), bundled('doctor.js'), bundled('doctor-entry.js')])
+          if (!visible.current || !current.current.data?.local || current.current.page !== 'doctor' || document.hidden) return
+          // The settings shell may itself be a modal portal. Put the diagnosis
+          // above it and release the modal as soon as Doctor hides its overlay.
+          const container = document.createElement('dialog')
+          container.setAttribute('aria-label', 'AI 排障')
+          container.style.cssText = 'position:fixed;inset:0;margin:0;border:0;padding:0;max-width:none;max-height:none;width:100vw;height:100dvh;background:transparent'
+          window.DshDoctorEntry.open({
+            state: () => {
+              const value = current.current.data
+              if (!visible.current || !value?.local || current.current.page !== 'doctor') return null
+              return { ...value, version: value.pluginVersion, mode: value.running ? 'gateway' : 'plugin',
+                upstream: { reachable: value.upstream }, events: { mux: { connected: value.runtime?.mux }, host: { connected: value.runtime?.host } } }
+            }, pluginMode: true, copy: text => navigator.clipboard.writeText(text),
+            toast: (message, tone) => change(tone === 'err' ? { error: message } : { info: message }),
+          })
+          const overlay = document.querySelector('.doctor-overlay')
+          if (!overlay) throw Error('MODULE_UNAVAILABLE')
+          const observer = new MutationObserver(() => {
+            if (overlay.getAttribute('aria-hidden') === 'true') container.close()
+          })
+          observer.observe(overlay, { attributes: true, attributeFilter: ['aria-hidden'] })
+          container.addEventListener('close', () => {
+            observer.disconnect()
+            window.DshDoctor.close()
+            document.body.append(overlay)
+            container.remove()
+          }, { once: true })
+          container.addEventListener('keydown', e => { if (e.key === 'Escape') e.stopPropagation() })
+          container.append(overlay)
+          document.body.append(container)
+          container.showModal()
+        } catch { fail(Error('MODULE_UNAVAILABLE')) }
+      }
       function advanced() {
         return div('stack', accessWarning(),
+          data.local && section('自定义内容',
+            row('more', '皮肤包管理', '', () => go('skins'), '导入、应用、导出和回滚 Remote 皮肤'),
+            row('more', '管理页面包', '', () => openPackages(), '导入、更新、启停、回滚或删除页面包')),
           data.running && section('访问管理',
+            data.local && row('stats', '访问记录', '全部 IP', () => go('records'), '查看通道、失败次数与客户端信息'),
             data.running && row('key', '访问密钥', data.dedicated ? data.keys.length + ' 个密钥' : '共享令牌', () => go('keys'), '切换独立密钥，管理权限与撤销'),
             data.running && row('radar', '限时配对', null, () => go('lan'), '让 Android 在同一 Wi-Fi 下发现这台电脑'),
             relay?.configured && relay.canManageDevices && relay.encryptedAllowed && row('lock', '中转加密设备', relay.encrypted ? relay.deviceCount + ' 台' : '未开启', () => go('encrypted'), '查看公网访问记录或撤销设备')),
@@ -756,6 +1135,26 @@ window.__ModuleLoader__.load({
             row('port', '网关端口', String(data.port || data.configuredPort || '待确认'), () => go('port'), '查看监听地址，修改连接端口'),
             row('doctor', '连接诊断', '', () => go('doctor'), '检查网络、防火墙和实时连接'),
             data.running && row('stats', '运行统计', '', () => go('usage'), '网关请求与近 7 天 Token 用量')))
+      }
+      function records() {
+        if (!data.local) return div('note', errors.FORBIDDEN)
+        if (!state.records) return sub(error ? '无法获取记录，请重试。' : '正在读取访问记录…')
+        const entries = state.records.entries
+        const edit = (action, id) => mutate(action, { id, name: form.name || '', confirm: true }, () => {
+          change({ editing: null, form: {}, info: action === 'noteAccess' ? '备注已保存。' : '已请求断开。' })
+          if (current.current.page === 'records') loadPanel('records')
+        })
+        return div('stack', sub('网关记录了 ' + entries.length + ' 个来源，当前在线 ' + entries.filter(d => d.online).length + ' 个。包含管理请求和未通过验证的连接。'),
+          ...entries.map(d => h('div', { key: d.id, className: 'box owner-host stack' },
+            div('line', div('fill', h('b', null, d.note || d.ip), sub((d.note ? d.ip + ' · ' : '') + (deviceType[d.kind] || (d.kind === 'admin' ? '管理端' : d.kind)))),
+              status(d.online ? '在线' : '离线', d.online ? 'online' : '')),
+            sub('最近访问 ' + when(d.lastSeen) + ' · ' + d.requests + ' 次请求 · ' + d.failures + ' 次认证失败'),
+            sub('实时通道 ' + ([d.mux && 'mux', d.host && 'host'].filter(Boolean).join(' / ') || '未连接')),
+            d.ua && h('details', null, h('summary', null, '客户端信息'), div('value', d.ua)),
+            state.editing === d.id && input('name', '来源备注', { maxLength: 40 }),
+            div('line', state.editing === d.id ? btn('保存备注', () => edit('noteAccess', d.id)) :
+              btn('修改备注', () => change({ editing: d.id, form: { name: d.note }, confirm: null })),
+              d.online && d.kind !== 'admin' && verify('kick-' + d.id, '断开连接', '仅断开当前连接，凭证仍可用于重连。', () => edit('kickAccess', d.id))))))
       }
       function network() {
         if (!data.running || data.localOnly) return div('note', data.localOnly ? errors.LOCAL_ONLY : errors.GATEWAY_UNAVAILABLE)
@@ -787,12 +1186,14 @@ window.__ModuleLoader__.load({
         if (!data.running || data.localOnly) return div('note', data.localOnly ? errors.LOCAL_ONLY : errors.GATEWAY_UNAVAILABLE)
         if (!addresses.length) return div('stack', sub(errors.NO_ADDRESS), btn('查看连接地址', () => go('network')))
         if (busy && !code) return null
+        if (code?.pairId && state.pair?.id === code.pairId && state.pair.status !== 'ready') return personalApproval(state.pair)
         if (code) return div('hero stack',
           h('b', null, download ? '用手机相机扫码安装' : '打开 DSH Remote，点「扫码连接电脑」'),
-          sub(download ? '手机和电脑需要连接同一网络。' : '扫码后会自动连接这台电脑，请勿分享配对码。'),
+          sub(download ? '手机和电脑需要连接同一网络。' : code.pairId ? '保持同一网络，扫码后在这里确认。请勿分享配对码。' : '扫码后会自动连接这台电脑，请勿分享配对码。'),
           h(PhoneCode, { matrix: code.matrix }),
           download ? sub('下载地址 · ' + code.downloadHost) :
             status('等待手机连接' + (code.relayUrl ? ' · 支持外网访问' : ''), ''),
+          code.pairId && btn('旧版客户端配对', () => showCode({ reserve: data.dedicated }), 'quiet'),
           !!code.relayUrl && sub(relayHint),
           !!code.tracking && !!code.relayUrl && !!relay?.progress &&
             sub(relay.progress === 'reached' ? '手机已通过公网访问，验证结果请看手机。' : '电脑已收到配对，等待公网验证。'),
@@ -860,11 +1261,15 @@ window.__ModuleLoader__.load({
         go('key', { selected: k.id, form: { name: k.note }, parent: page === 'device' ? 'device' : 'keys' })
       }
       function credential(id) {
-        return verify('copy', id ? '复制设备密钥' : '复制共享令牌',
+        return div('line', verify('reveal', id ? '显示设备密钥' : '显示共享令牌', '仅在安全的电脑上查看，不要向他人展示。',
+          () => run('submit', 'copyAccess', { id, confirm: true, dedicated: data.dedicated }, result => {
+            if (!document.hidden && current.current.page === page)
+              change({ secret: { type: 'key', text: result.credential, until: Date.now() + 60000 } })
+          })), verify('copy', id ? '复制设备密钥' : '复制共享令牌',
           '剪贴板中的凭证可以访问这台电脑。请仅粘贴到自己的受信设备，使用后清空剪贴板。', () =>
             run('submit', 'copyAccess', { id, confirm: true, dedicated: data.dedicated }, result => {
               if (!document.hidden) copy(result.credential, '已复制私密凭证。')
-            }), false, 'quiet')
+            }), false, 'quiet'))
       }
       function keys() {
         const mode = data.dedicated
@@ -876,6 +1281,9 @@ window.__ModuleLoader__.load({
               '切换会立即断开远控设备、关闭限时配对。' + (mode ? '已有独立密钥会保留，切换回来可复用。' : '原共享令牌将不能用于远控。'),
               () => mutate('keyMode', { dedicated: mode, enabled: !mode, confirm: true }, () => change({ info: '已切换，请重新配对设备。' }))) :
               sub(data.local ? '当前网关不支持切换密钥。' : errors.FORBIDDEN)),
+          !mode && data.local && !!data.inactiveKeys?.length && h('details', null, h('summary', null, '已停用密钥的扩展授权'),
+            div('stack', sub('共享模式下可以检查并撤销先前的扩展授权。'),
+              ...data.inactiveKeys.map(k => btn(k.note || k.id, () => openPackages(k))))),
           mode ? h(React.Fragment, null,
             !!data.keys.length && section('已保存的密钥', ...data.keys.map((k, i) =>
               h('button', { key: k.id, type: 'button', className: 'row nav', disabled: !!busy, onClick: () => openKey(k) },
@@ -890,21 +1298,23 @@ window.__ModuleLoader__.load({
               btn('添加设备密钥', () => mutate('createKey', { dedicated: true, name: form.name || '', readOnly: !!form.readOnly,
                 ...(form.keyDays ? { days: Number(form.keyDays) } : {}) },
                 () => change({ form: {}, info: '已添加。点击密钥可显示配对码。' })), 'primary', 'plus'))) :
-            div('stack', btn('显示配对码', connect, 'primary', 'qr'), data.local && credential(),
+            div('stack', btn('显示配对码', connect, 'primary', 'qr'), data.local && credential(), data.local && privateValue(),
               data.sharedLocked ? sub('共享令牌由环境变量提供，无法在此轮换。') :
               data.local && verify('rotate', '轮换共享令牌', '旧令牌立即失效，所有远控设备需要重新扫码。', () =>
-                mutate('rotateShared', { dedicated: false, confirm: true }, () => change({ info: '共享令牌已更新。' })), false, 'danger')))
+                mutate('rotateShared', { dedicated: false, confirm: true }, () => change({ info: '共享令牌已更新。', secret: null })), false, 'danger')))
       }
       function key() {
         const selected = data.keys.find(k => k.id === state.selected)
         if (!selected) return div('note', errors.KEY_REQUIRED)
         const expired = selected.expiresAt && selected.expiresAt <= Date.now()
         const act = (action, args, message) => mutate(action, { dedicated: true, id: selected.id, confirm: true, ...args },
-          () => action === 'revokeKey' ? go('keys', { info: message }) : change({ info: message }))
+          () => action === 'revokeKey' ? go('keys', { info: message }) : change({ info: message, secret: null }))
         return div('stack', div('note', h('b', null, selected.note || '独立密钥'), sub('上次使用 ' + when(selected.lastUsed))),
           expired ? sub('密钥已过期，请新建设备密钥后重新配对。') : div('line', btn('显示配对码', () => { go('pair', { parent: 'key' }); showCode({ keyId: selected.id }) }, 'primary', 'qr', !addresses.length || data.localOnly),
             data.local && credential(selected.id)),
+          data.local && !expired && privateValue(),
           data.local && h(React.Fragment, null,
+            btn('扩展授权', () => openPackages(selected)),
             input('name', '密钥备注', { maxLength: 40 }),
             btn('保存备注', () => act('keyNote', { name: form.name || '' }, '已更新密钥备注。')),
             section('主机状态权限', detail('队列和定时任务', selected.readOnly ? '只读' : '读写')),
@@ -977,6 +1387,7 @@ window.__ModuleLoader__.load({
               if (next.length > 20000) return change({ error: '反馈草稿长度不足以附加诊断，请先精简内容。' })
               go('feedback', { parent: 'doctor', feedback: { type: 'bug', ...draft, message: next }, info: '已将诊断放入草稿。请补充问题，核对后再提交。' })
             }, 'quiet')),
+          data.local && btn('发起 AI 排障', openDiagnosis, '', 'doctor'),
           h('details', null, h('summary', null, 'AI 排查问题'),
             div('stack', sub('将以下摘要和只读排查指令复制到 DSH 对话中。可自行补充现象，确认后再发送。'),
               div('note msg', report),
@@ -1201,6 +1612,8 @@ window.__ModuleLoader__.load({
               btn('绑定此电脑', () => mutate('relayKey', { key: form.key }, () => change({ form: { ...form, key: '' }, info: '已绑定，请在手机上确认公网连接。' })), '', null, !form.key?.trim()))))
         const pending = a?.status === 'draft' || a?.status === 'submitted'
         return div('stack',
+          data.local && div('box', row('key', '我的设备', '授权与办理', () => go('owner', { parent: 'relay' }),
+            '管理设备权限与多台电脑的服务')),
           !pending && host,
           !!data.local && !!relay?.configured && !a?.bound && div('stack',
             btn('通过本机续费或加购', () => sponsor('host'), !a?.id ? 'primary' : '', 'cloud'),
@@ -1228,7 +1641,7 @@ window.__ModuleLoader__.load({
           pending && h('details', null, h('summary', null, '主机连接与公网地址'), host),
           showApplication && !a?.storageError && div('stack',
             relay?.configured && sub('需要查看原申请的私人留言或领取密钥时，可单独恢复查询凭证。'),
-            !relay?.configured && (cfg ? div('stack',
+            !relay?.configured && (!data.local || a?.id) && (cfg ? div('stack',
               sub(cfg.accepting ? (cfg.serviceOrders ? '基础档 · 1 个服务月 · ¥' + (cfg.priceCents / 100).toFixed(2) :
                 '赞助开通，最低 ' + cfg.minimumYuan + ' 元。') + ' 创建申请后，查询凭证自动保存在这台电脑。' : '当前暂停新申请。'),
               cfg.accepting && btn('选择开通套餐', () => choosePlan('begin'), 'primary')) :
@@ -1279,17 +1692,17 @@ window.__ModuleLoader__.load({
             onChange: e => change({ form: { text: e.target.value } }) }),
           btn('发送留言', send, 'primary', null, !form.text?.trim()))
       }
-      const pages = { home: '手机连接', quick: 'Cloudflare 隧道', devices: '全部设备', device: '设备详情', network: '连接地址', pair: '扫码配对', download: '下载 Android App',
+      const pages = { home: '手机连接', skins: '皮肤包管理', records: '访问记录', owner: '我的设备', quick: 'Cloudflare 隧道', devices: '全部设备', device: '设备详情', network: '连接地址', pair: '扫码配对', download: '下载 Android App',
         gateway: '网关与版本', feedback: '消息与反馈', relay: '云中转', messages: '消息与反馈', restore: '恢复申请', plans: planTitle[state.orderAction],
         advanced: '高级设置', port: '网关端口', keys: '访问密钥', key: '设备密钥', doctor: '连接诊断', lan: '限时配对', usage: '运行统计', encrypted: '中转加密设备' }
-      const views = { home, quick, devices: () => devicesView(data.devices, true), device, gateway, network, pair: pairing, download: pairing,
+      const views = { home, skins: () => data.local ? h(ProfileSkins) : sub(errors.FORBIDDEN), records, owner, quick, devices: () => devicesView(data.devices, true), device, gateway, network, pair: pairing, download: pairing,
         relay: cloud, plans, messages: inbox, feedback, restore, advanced, port, keys, key, doctor, lan, usage, encrypted }
       const back = () => {
-        const target = state.parent || ({ port: 'advanced', keys: 'advanced', key: 'keys', doctor: 'advanced', lan: 'advanced',
+        const target = state.parent || ({ skins: 'advanced', records: 'advanced', port: 'advanced', keys: 'advanced', key: 'keys', doctor: 'advanced', lan: 'advanced',
           usage: 'advanced', encrypted: 'advanced', restore: 'relay' })[page] || 'home'
         go(target, { form: target === 'device' ? { name: state.device.note } : target === 'key' ? { name: data.keys?.find(k => k.id === state.selected)?.note } : {} })
       }
-      const offline = !data?.running && ['devices', 'device', 'keys', 'key', 'lan', 'usage', 'encrypted'].includes(page)
+      const offline = !data?.running && ['records', 'owner', 'devices', 'device', 'keys', 'key', 'lan', 'usage', 'encrypted'].includes(page)
       return h('section', { ref: root, className: 'dsr-phone', 'aria-label': '手机连接' }, h('style', null, css),
         div('line top', page !== 'home' && btn('返回', back, 'quiet only', 'back'),
           div('title fill', pages[page]), btn('刷新', () => refresh(true), 'quiet only', 'refresh'),
@@ -1511,6 +1924,100 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // DSH 0.3 stores manual order in the renderer, independently of workspace
+    // membership. Read its saved order but let its own action update the live
+    // store. Never switch modes, select a session, or change global pins.
+    function watchRemoteCreations(ui) {
+      const sessions = ui?.sessions?.list, workspaces = ui?.workspaces?.list
+      if (![sessions, workspaces].every(store => typeof store?.subscribe === 'function' && typeof store.getSnapshot === 'function') ||
+          typeof ui.view?.syncSessionOrders !== 'function') return
+      const flat = '__flat_session_order__'
+      let stopped = false, timer, retryTimer, pending, dirty = false, previous = ''
+      // DSH may have saved its current blank and appended a newly arrived
+      // row before our asynchronous lookup returns. Protect the preexisting
+      // order and each already handled id, not this automatic append.
+      const handled = new Set()
+      function rememberOrder(order) {
+        for (const ids of Object.values(order || {})) {
+          if (Array.isArray(ids)) for (const id of ids) handled.add(id)
+        }
+      }
+      let manual = false
+      try {
+        const order = manualOrder()
+        manual = !!order
+        rememberOrder(order)
+      } catch { return }
+      function manualOrder() {
+        const view = JSON.parse(localStorage.getItem('dsh.workspace.view.v5') || 'null')
+        return view?.orderBy === 'manual' && typeof view.sessionOrderByAccount === 'object' ? view.sessionOrderByAccount : null
+      }
+      function reconcile(rows) {
+        const list = sessions.getSnapshot(), groups = workspaces.getSnapshot(), saved = manualOrder()
+        if (!saved) { manual = false; previous = ''; return }
+        if (list.phase !== 'ready' || groups.phase !== 'ready' || groups.state === 'loading') return
+        const changes = Object.create(null)
+        // Gateway returns oldest first. Update both views with a single action.
+        const placed = []
+        for (const { sessionId: id, workspaceId } of rows) {
+          const item = Object.hasOwn(list.byId, id) && list.byId[id]
+          if (handled.has(id) || !item || item.blank || ['subagent', 'side'].includes(item.origin) || groups.archivedSessionIds.includes(id)) continue
+          const key = groups.items.find(group => group.sessionIds.includes(id))?.workspaceId || ''
+          if (workspaceId && workspaceId !== key) continue
+          for (const account of [key, flat]) {
+            const current = saved[account] || []
+            if (!Array.isArray(current)) continue
+            // A newly appended row can be dragged while the lookup is in flight.
+            // Keep its position if it already precedes an existing manual row.
+            const index = current.indexOf(id)
+            if (index >= 0 && current.slice(index + 1).some(old => handled.has(old))) continue
+            const order = changes[account] || current
+            if (order[0] !== id) changes[account] = [id, ...order.filter(old => old !== id)]
+          }
+          placed.push(id)
+        }
+        if (Object.keys(changes).length) ui.view.syncSessionOrders(changes)
+        for (const id of placed) handled.add(id)
+      }
+      async function refresh(retry) {
+        if (stopped) return
+        if (pending) { dirty = true; return }
+        let changed = false
+        try {
+          const list = sessions.getSnapshot(), groups = workspaces.getSnapshot()
+          if (list.phase !== 'ready' || groups.phase !== 'ready' || groups.state === 'loading') { previous = ''; return }
+          const order = manualOrder()
+          if (!order) { manual = false; previous = ''; return }
+          if (!manual) { rememberOrder(order); manual = true }
+          const signature = JSON.stringify([list.ids.map(id => [id, list.byId[id]?.blank]), groups.items.map(g => [g.workspaceId, g.sessionIds])])
+          if (!retry && signature === previous) return
+          changed = !retry
+          previous = signature
+          pending = new AbortController()
+          const reply = await callSettings('sessionCreations', {}, pending)
+          if (!stopped) reconcile(reply.sessions)
+        } catch {
+          // Older gateways and renderers without the matching store stay unchanged.
+        } finally {
+          pending = null
+          if (!stopped && dirty) { dirty = false; schedule() }
+          // The Host can publish a changed list before the create RPC returns.
+          if (!stopped && changed) {
+            clearTimeout(retryTimer)
+            retryTimer = setTimeout(() => refresh(true), 1200)
+          }
+        }
+      }
+      function schedule() {
+        if (stopped || timer !== undefined) return
+        timer = setTimeout(() => { timer = undefined; return refresh(false) }, 180)
+      }
+      const offSessions = sessions.subscribe(schedule)
+      const offWorkspaces = workspaces.subscribe(schedule)
+      schedule()
+      return () => { stopped = true; clearTimeout(timer); clearTimeout(retryTimer); pending?.abort(); offSessions(); offWorkspaces() }
+    }
+
     var inject = ['slots']
     function apply(ctx) {
       mountCuaSource(ctx)
@@ -1520,6 +2027,10 @@ window.__ModuleLoader__.load({
         location.replace('/remote/admin/#remote/devices')
         return
       }
+      // Optional injection keeps older Hosts' connection entry available.
+      ctx.inject?.(['uiWorkspace'], child => {
+        child.effect(() => watchRemoteCreations(child.get('uiWorkspace')), 'dsh-remote: manual session order')
+      })
       var moreAvailable = false, listeners = new Set(), active = true, pending = null
       let settingsAvailable = false
       const settingsListeners = new Set()
