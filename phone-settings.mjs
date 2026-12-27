@@ -286,6 +286,8 @@ async function ownerTree(input, proxyGateway) {
   const fields = new Map([
     ['sync', []], ['create', ['name', 'wallet', 'cloud']], ['prepare', ['name']],
     ['approve', ['request']], ['accept', ['response']],
+    ['exportKit', []], ['restoreKit', ['archive','key']], ['prepareMove', []],
+    ['reviewMove', ['response']], ['finishMove', ['response']],
     ['pairStatus', ['id']], ['decidePair', ['id', 'device', 'role']], ['setRole', ['id', 'role']], ['invite', []], ['backup', []],
     ['rename', ['name']], ['cloud', ['enabled']], ['revoke', ['id']],
     ['refresh', []], ['buy', ['targets', 'need']], ['cancel', []], ['check', ['trade']],
@@ -318,23 +320,34 @@ async function ownerTree(input, proxyGateway) {
     const code = v?.code || v?.error
     failure(/^[A-Z_]{2,48}$/.test(code || '') ? code : 'GATEWAY_UNAVAILABLE', result?.status || 503)
   }
+  const roster = v.roster && Number.isInteger(v.roster.computers) && Number.isInteger(v.roster.controllers)
+    ? { computers: v.roster.computers, controllers: v.roster.controllers,
+      soleComputer: v.roster.computers === 1, soleController: v.roster.controllers === 1 } : undefined
   if (action === 'pairStatus' || action === 'decidePair') {
     const { id, device, status, name, known, role, join } = v
     if (id !== input.id || !['ready','waiting','denied','joining','approved','received'].includes(status)) failure('INVALID_TREE')
-    return { pair: { id, device, status, name: label(name), known, role, join } }
+    return { pair: { id, device, status, name: label(name), known, role, join, upgrade: v.upgrade === true, roster } }
   }
-  const output = new Map([['invite', 'code'], ['backup', 'wallet'], ['prepare', 'request'], ['approve', 'response']]).get(action)
+  if (action === 'exportKit') {
+    if (!/^dtb1\.[\w-]+$/.test(v.archive) || !/^dtk1\.[\w-]{43}$/.test(v.key)) failure('INVALID_TREE')
+    return { archive: v.archive, key: v.key }
+  }
+  if (action === 'reviewMove') {
+    if (!/^[a-f0-9]{32}$/.test(v.target) || !Array.isArray(v.hosts)) failure('INVALID_TREE')
+    return { target: v.target, hosts: v.hosts.map(name => label(name)) }
+  }
+  const output = new Map([['prepareMove', 'request'], ['invite', 'code'], ['backup', 'wallet'], ['prepare', 'request'], ['approve', 'response']]).get(action)
   if (output) {
     if (typeof v[output] !== 'string' || !v[output] || (action === 'invite' && !/^\d{12}$/.test(v.code))) failure('INVALID_TREE')
     return { result: v[output] }
   }
-  if (v.configured === false) return { tree: { configured: false } }
+  if (v.configured === false) return { tree: { configured: false, roster } }
   if (!v.configured || !v.billing || !Array.isArray(v.hosts) || !Array.isArray(v.devices)) failure('INVALID_TREE')
   const { known, closed, available, error, orders, waiting, hosts } = v.billing
   const url = waiting?.url
   if (url && !/^https:\/\/ifdian\.net\/order\/create\?/.test(url)) failure('INVALID_TREE')
   return { tree: {
-    configured: true, account: v.account, host: v.host, cloud: v.cloud,
+    configured: true, account: v.account, host: v.host, cloud: v.cloud, roster,
     devices: v.devices.map(({ id, name, role, scope }) => ({ id, name, role, scope })),
     hosts: v.hosts.map(({ id, name, urls, cloud }) => ({ id, name, urls, cloud })),
     billing: {

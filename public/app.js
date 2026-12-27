@@ -11,7 +11,7 @@ const DIRECT_POLL_FEEDBACK_URL = 'https://vm-0-2-ubuntu.tail1f6fc4.ts.net/submit
 /* ---------------- 状态 ---------------- */
 const LS = {
   // Browser sessions must never inherit another user's saved hosts or keys.
-  transient(k) { return globalThis.DshWebSession && ['token','server','servers','servers-v2','activeServer'].includes(k) },
+  transient(k) { return (globalThis.DshWebSession || globalThis.DshTablet?.embedded) && ['token','server','servers','servers-v2','activeServer'].includes(k) },
   get(k, d) { if (this.transient(k)) return d; try { return localStorage.getItem(k) ?? d } catch { return d } },
   set(k, v) { if (this.transient(k)) return true; if (globalThis.DshWebSession && String(v).includes(globalThis.DshWebSession.handle)) return false; try { localStorage.setItem(k, v); return true } catch(error) { try { globalThis.DshDiagnostics?.storageFailure(k,error) } catch {} return false } },
   del(k) { if (this.transient(k)) return; try { localStorage.removeItem(k) } catch {} }
@@ -149,6 +149,7 @@ for (const key of ['server', 'token']) {
     set(next) {
       if (next === value) return
       cancelHistoryLoad()
+      if (!switchingPairedRoute && state.current) globalThis.DshTablet?.leavingHost?.()
       value = next; connectionGeneration++
       if (state.versionWarningMode) closeAppVersionWarning()
       globalThis.DshCua?.reset()
@@ -244,139 +245,153 @@ function toast(text, kind = '') {
   toast._t = setTimeout(() => el.classList.add('hidden'), 3200)
 }
 
-/* ---------------- 应用内选择抽屉 ---------------- */
-const CUSTOM_SELECT_TITLES = {
-  'session-workspace-filter': 'workspace.select',
-  'session-search-workspace': 'workspace.select',
-  'session-sort': 'sessions.sortLabel',
-  'fs-workspace': 'workspace.select',
-  'mobile-enter-action': 'settings.mobileEnterTitle',
-  'busy-send-mode': 'settings.busySendTitle',
-  'bg-interval': 'settings.bgIntervalTitle',
-  'new-session-workspace': 'workspace.select',
-  'new-session-agent-preset': 'newSession.type',
-  'workspace-agent-preset': 'newSession.type'
-}
+/* ---------------- 手机端下拉选择 ---------------- */
+// Use the browser's skinnable picker when available. Older WebViews hand an
+// unstyled select to Android, so intercept activation there, including controls
+// created later by extensions. The original select owns value, focus and events.
 let customSelectCurrent = null
 
-function syncCustomSelect(select) {
-  const trigger = select?._customSelectTrigger
-  if (!trigger) return
-  const option = select.selectedOptions?.[0] || select.options?.[select.selectedIndex]
-  const label = trigger.querySelector('.custom-select-trigger-label')
-  if (label) label.textContent = option?.textContent?.trim() || t('select.choose')
-  trigger.disabled = !!select.disabled
-  trigger.setAttribute('aria-expanded', customSelectCurrent?.select === select ? 'true' : 'false')
+function enhanceCustomSelect(select) {
+  if (!select?.options) return
+  for (const option of select.options) {
+    const raw = option.textContent
+    const name = option.dataset.workspaceName
+    const split = name ? name.length : raw.indexOf(' — ')
+    if (split < 1 || raw.slice(split, split + 3) !== ' — ') continue
+    option.dataset.path = raw.slice(split + 3)
+    option.setAttribute('aria-label', raw)
+    option.textContent = raw.slice(0, split)
+  }
+}
+
+function positionSelectMenu() {
+  if (!customSelectCurrent) return
+  const { select, menu } = customSelectCurrent
+  const r = select.getBoundingClientRect()
+  const viewport = window.visualViewport
+  const x = viewport?.offsetLeft || 0, y = viewport?.offsetTop || 0
+  const right = x + (viewport?.width || innerWidth) - 10
+  const bottom = y + (viewport?.height || innerHeight) - 10
+  if (!r.width || !r.height || r.bottom <= y || r.top >= bottom || select.matches(':disabled')) {
+    closeCustomSelect({ restoreFocus: false })
+    return
+  }
+  const width = Math.min(right - x - 10, Math.max(r.width, 194))
+  const left = r.left + width > right ? r.right - width : r.left
+  menu.style.width = width + 'px'
+  menu.style.left = Math.max(x + 10, Math.min(left, right - width)) + 'px'
+  const below = bottom - r.bottom - 5, above = r.top - y - 15
+  const up = below < Math.min(menu.scrollHeight + 2, 352) && above > below
+  menu.style.maxHeight = Math.min(352, Math.max(60, up ? above : below)) + 'px'
+  menu.style.top = Math.max(y + 10, Math.min(bottom - menu.offsetHeight, up ? r.top - 5 - menu.offsetHeight : r.bottom + 5)) + 'px'
+  menu.style.transformOrigin = up ? 'bottom' : 'top'
 }
 
 function closeCustomSelect({ restoreFocus = true } = {}) {
-  if (!$('custom-select-sheet')) return
-  const previous = customSelectCurrent
+  if (!customSelectCurrent) return
+  const {select, menu, observer} = customSelectCurrent
   customSelectCurrent = null
-  $('custom-select-backdrop').classList.add('hidden')
-  $('custom-select-sheet').classList.add('hidden')
-  if (previous?.select) syncCustomSelect(previous.select)
-  if (restoreFocus) previous?.trigger?.focus?.({ preventScroll: true })
-}
-
-function customSelectOptionCopy(option) {
-  const copy = document.createElement('span')
-  copy.className = 'custom-select-option-copy'
-  const raw = option.textContent?.trim() || ''
-  const separator = raw.indexOf(' — ')
-  const name = document.createElement('span')
-  name.className = 'custom-select-option-name'
-  name.textContent = separator >= 0 ? raw.slice(0, separator) : raw
-  copy.appendChild(name)
-  if (separator >= 0) {
-    const path = document.createElement('span')
-    path.className = 'custom-select-option-path'
-    path.textContent = raw.slice(separator + 3)
-    copy.appendChild(path)
-  }
-  return copy
+  observer.disconnect()
+  window.removeEventListener('resize', positionSelectMenu)
+  window.visualViewport?.removeEventListener('resize', positionSelectMenu)
+  window.visualViewport?.removeEventListener('scroll', positionSelectMenu)
+  select.removeAttribute('aria-expanded')
+  select.removeAttribute('aria-controls')
+  if (menu.open) menu.close()
+  menu.replaceChildren()
+  if (restoreFocus && select.isConnected) select.focus({ preventScroll: true })
 }
 
 function openCustomSelect(select) {
-  const trigger = select?._customSelectTrigger
-  if (!select || !trigger || select.disabled) return
-  syncCustomSelect(select)
-  customSelectCurrent = { select, trigger }
-  const titleKey = CUSTOM_SELECT_TITLES[select.id]
-  $('custom-select-title').textContent = t(titleKey || 'select.choose')
-  const options = $('custom-select-options')
-  options.replaceChildren()
-  let selectedButton = null
-  Array.from(select.options).forEach(option => {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.className = 'custom-select-option' + (option.selected ? ' current' : '')
-    button.setAttribute('role', 'option')
-    button.setAttribute('aria-selected', option.selected ? 'true' : 'false')
-    button.disabled = option.disabled
-    button.appendChild(customSelectOptionCopy(option))
-    const check = document.createElement('span')
-    check.className = 'custom-select-option-check'
-    check.setAttribute('aria-hidden', 'true')
-    check.textContent = option.selected ? '✓' : ''
-    button.appendChild(check)
-    button.addEventListener('click', () => {
-      if (option.disabled) return
-      select.value = option.value
+  if (select.matches(':disabled') || !select.options.length || customSelectCurrent?.select === select) return
+  closeCustomSelect({ restoreFocus: false })
+  const menu = $('custom-select-menu')
+  const label = select.getAttribute('aria-label') || select.labels?.[0]?.firstChild?.textContent?.trim() || t('select.choose')
+  menu.setAttribute('aria-label', label)
+  let selectedButton
+  for (const option of select.options) {
+    if (option.hidden || option.closest('optgroup[hidden]')) continue
+    const item = document.createElement('button')
+    item.type = 'button'
+    item.setAttribute('role', 'option')
+    item.setAttribute('aria-selected', String(option.selected))
+    item.disabled = option.matches(':disabled')
+    item.textContent = option.label
+    if (option.dataset.path) item.dataset.path = option.dataset.path
+    item.addEventListener('click', () => {
+      if (!select.isConnected || option.closest('select') !== select || option.matches(':disabled') || select.matches(':disabled')) return
+      const changed = select.selectedIndex !== option.index
+      select.selectedIndex = option.index
+      closeCustomSelect()
+      if (!changed) return
       select.dispatchEvent(new Event('input', { bubbles: true }))
       select.dispatchEvent(new Event('change', { bubbles: true }))
-      syncCustomSelect(select)
-      closeCustomSelect()
     })
-    options.appendChild(button)
-    if (option.selected) selectedButton = button
+    menu.append(item)
+    if (option.selected && !item.disabled) selectedButton = item
+  }
+  if (!menu.childElementCount) return
+  const observer = new MutationObserver(records => {
+    if (!select.isConnected || !select.getClientRects().length || records.some(r => select.contains(r.target))) {
+      closeCustomSelect({ restoreFocus: false })
+    }
   })
-  $('custom-select-backdrop').classList.remove('hidden')
-  $('custom-select-sheet').classList.remove('hidden')
-  syncCustomSelect(select)
-  setTimeout(() => (selectedButton || options.querySelector('button:not(:disabled)'))?.focus(), 30)
-}
-
-function enhanceCustomSelect(select) {
-  if (!select || select._customSelectTrigger || select.multiple || Number(select.size) > 1) return
-  select.classList.add('custom-select-native')
-  select.tabIndex = -1
-  select.setAttribute('aria-hidden', 'true')
-  const trigger = document.createElement('button')
-  trigger.type = 'button'
-  trigger.id = `${select.id}-trigger`
-  trigger.className = 'custom-select-trigger'
-  if (select.classList.contains('workspace-select')) trigger.classList.add('workspace-select-trigger')
-  if (select.classList.contains('full')) trigger.classList.add('full')
-  if (select.classList.contains('session-sort')) trigger.classList.add('session-sort-trigger')
-  if (select.classList.contains('setting-select')) trigger.classList.add('setting-select-trigger')
-  trigger.setAttribute('aria-haspopup', 'listbox')
-  trigger.setAttribute('aria-expanded', 'false')
-  const label = document.createElement('span')
-  label.className = 'custom-select-trigger-label'
-  trigger.appendChild(label)
-  trigger.addEventListener('click', () => openCustomSelect(select))
-  select.insertAdjacentElement('afterend', trigger)
-  select._customSelectTrigger = trigger
-  const associatedLabel = document.querySelector(`label[for="${CSS.escape(select.id)}"]`)
-  if (associatedLabel) associatedLabel.htmlFor = trigger.id
-  select.addEventListener('change', () => syncCustomSelect(select))
-  select._customSelectObserver = new MutationObserver(() => syncCustomSelect(select))
-  select._customSelectObserver.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'selected'] })
-  syncCustomSelect(select)
+  customSelectCurrent = {select, menu, observer}
+  select.setAttribute('aria-expanded', 'true')
+  select.setAttribute('aria-controls', menu.id)
+  menu.showModal()
+  positionSelectMenu()
+  if (!menu.open) return
+  const target = selectedButton || menu.querySelector('button:enabled')
+  target?.focus({ preventScroll: true })
+  if (target) menu.scrollTop = target.offsetTop - (menu.clientHeight - target.offsetHeight) / 2
+  observer.observe(select, {subtree:true, childList:true, attributes:true, characterData:true})
+  observer.observe(document.body, {subtree:true, childList:true})
+  window.addEventListener('resize', positionSelectMenu)
+  window.visualViewport?.addEventListener('resize', positionSelectMenu)
+  window.visualViewport?.addEventListener('scroll', positionSelectMenu)
 }
 
 function initCustomSelects() {
-  document.querySelectorAll('select').forEach(enhanceCustomSelect)
-  $('custom-select-backdrop').addEventListener('click', () => closeCustomSelect())
-  $('custom-select-close').addEventListener('click', () => closeCustomSelect())
-  $('custom-select-cancel').addEventListener('click', () => closeCustomSelect())
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && customSelectCurrent) {
-      event.preventDefault()
-      closeCustomSelect()
-    }
+  if (window.CSS?.supports('appearance', 'base-select') && CSS.supports('selector(select::picker(select))')) {
+    document.documentElement.classList.add('native-select-picker')
+    return
+  }
+  const menu = $('custom-select-menu')
+  const single = el => el?.tagName === 'SELECT' && !el.multiple && el.size <= 1
+  document.addEventListener('mousedown', event => {
+    if (single(event.target) && event.button === 0) event.preventDefault()
+  }, true)
+  document.addEventListener('click', event => {
+    if (!single(event.target)) return
+    event.preventDefault()
+    openCustomSelect(event.target)
+  }, true)
+  menu.addEventListener('click', event => {
+    if (event.target === menu) closeCustomSelect()
   })
+  menu.addEventListener('cancel', event => { event.preventDefault(); closeCustomSelect() })
+  menu.addEventListener('close', () => { if (!menu.open) closeCustomSelect({ restoreFocus: false }) })
+  document.addEventListener('keydown', event => {
+    if (!customSelectCurrent) {
+      if (single(event.target) && [' ', 'Enter', 'F4', 'ArrowDown', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault()
+        openCustomSelect(event.target)
+      }
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeCustomSelect()
+    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault()
+      const items = [...menu.querySelectorAll('button:enabled')]
+      const index = items.indexOf(document.activeElement)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1)
+      items[Math.max(0, Math.min(items.length - 1, next))]?.focus()
+    }
+  }, true)
 }
 
 /* ---------------- 反馈 ---------------- */
@@ -781,7 +796,7 @@ async function safeRpc(method, payload, errText) {
     if (!connection.valid()) return null
     if (e.message === 'AUTH') authFailure()
     else if (e.status === 426) authFailure(426)
-    else if (method !== 'session.list' || !globalThis.DshDeviceHub?.pairing()) toast(errText ? `${errText}：${e.message}` : e.message, 'err')
+    else if (method !== 'session.list' || !(globalThis.DshDeviceHub?.pairing() || globalThis.DshDeviceHub?.planning?.())) toast(errText ? `${errText}：${e.message}` : e.message, 'err')
     return null
   }
 }
@@ -827,7 +842,7 @@ async function refreshHostDescription({ notify = false, afterPair = false } = {}
       const desc = $('host-desc')
       if (desc && host) desc.textContent = hostDescriptionText(host)
       renderOverview()
-      void offerLocalRelayPairing(connection)
+      if (!globalThis.DshTablet?.embedded) void offerLocalRelayPairing(connection)
       return host
     } catch (error) {
       if (!connection.valid()) return null
@@ -983,6 +998,7 @@ function loadServers() {
 }
 
 function saveServers() {
+  globalThis.DshTablet?.routesChanged?.()
   LS.set('servers-v2', JSON.stringify({
     servers: state.servers,
     groups: state.groups,
@@ -1182,6 +1198,7 @@ function refreshableEntry() {
   return null
 }
 function schedulePairedRefresh(force = false) {
+  if (globalThis.DshTablet?.embedded) return
   if (document.hidden || !state.token || navigator.onLine === false || !refreshableEntry()) return
   if (force) {
     pairingRefresh?.abort()
@@ -1645,12 +1662,12 @@ function backGroupDrawer() {
   else closeGroupDrawer()
 }
 
-function openGroupDrawer() {
+function openGroupDrawer(source) {
   const drawer = $('group-drawer')
   const backdrop = $('group-drawer-backdrop')
   const trigger = $('group-drawer-trigger')
   if (!drawer || !backdrop || !trigger) return
-  groupDrawerReturnFocus = document.activeElement === $('btn-session-more') ? document.activeElement : trigger
+  groupDrawerReturnFocus = source || (document.activeElement === $('btn-session-more') ? document.activeElement : trigger)
   drawer.classList.remove('hidden')
   backdrop.classList.remove('hidden')
   document.body.classList.add('group-drawer-open')
@@ -1659,7 +1676,7 @@ function openGroupDrawer() {
   setGroupDrawerPanel('', false)
   drawer.querySelector('.group-drawer-icons').scrollTop = 0
   requestAnimationFrame(() => {
-    if (groupDrawerOpen()) $('group-drawer-close')?.focus({ preventScroll: true })
+    if (groupDrawerOpen() && !drawer.dataset.panel) $('group-drawer-close')?.focus({ preventScroll: true })
   })
 }
 
@@ -1687,7 +1704,7 @@ function keepGroupDrawerFocus(event) {
   }
   if (event.key !== 'Tab') return
   const drawer = $('group-drawer')
-  const targets = [...drawer.querySelectorAll('button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')]
+  const targets = [...drawer.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')]
     .filter(element => element.getClientRects().length)
   if (!targets.length) return
   const first = targets[0]
@@ -2251,7 +2268,7 @@ async function pollKind(kind, cancellation) {
       if (state.current) void resyncCurrentSession()
     },
     beforeReplay(events, effectiveSince) {
-      if (kind !== 'mux' || !window.NativeBackground?.handlePendingEvent) return
+      if (kind !== 'mux' || globalThis.DshTablet?.embedded || !window.NativeBackground?.handlePendingEvent) return
       // Mark resolved requests before replaying the baseline to avoid duplicate notifications.
       for (const item of events) {
         const payload = item.event?.payload
@@ -2343,9 +2360,9 @@ function onMuxFrame(full) {
 function onHostFrame(full) {
   const f = full.payload
   if (!f) return
-  if (f.type === 'host/relay-activation') { void syncRelayActivation(f.activationId); return }
+  if (f.type === 'host/relay-activation') { if (!globalThis.DshTablet?.embedded) void syncRelayActivation(f.activationId); return }
   if (f.type === 'schedule/changed') { void hostSchedule?.refresh(true); return }
-  if (['host/session-status', 'host/agent-error'].includes(f.type) && typeof window !== 'undefined' && window.NativeBackground?.handleTaskEvent) window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify(full), f.replay === true)
+  if (!globalThis.DshTablet?.embedded && ['host/session-status', 'host/agent-error'].includes(f.type) && typeof window !== 'undefined' && window.NativeBackground?.handleTaskEvent) window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify(full), f.replay === true)
   if (f.type === 'host/pinned-sessions-changed') {
     state.wbPinned = Array.isArray(f.pinnedSessionIds) ? f.pinnedSessionIds : []
     renderSessions()
@@ -2495,7 +2512,7 @@ function observeCompactionEvent(sessionId, event, meta = {}) {
 }
 
 function forwardTaskEvent(sessionId, event, meta = {}) {
-  if (!window.NativeBackground?.handleTaskEvent) return
+  if (globalThis.DshTablet?.embedded || !window.NativeBackground?.handleTaskEvent) return
   const frame = { remoteEventId: meta.remoteEventId, payload: { type: 'session/event', sessionId, event } }
   try { window.NativeBackground.handleTaskEvent(bgBase(), state.token || '', JSON.stringify(frame), meta.replay === true) } catch {}
 }
@@ -2583,6 +2600,7 @@ async function refreshSessions() {
   }
   applyPendingProjections()
   writeSessionCache(state.sessions)
+  globalThis.DshTablet?.listed?.(connection.valid)
   globalThis.DshDeviceHub?.sessions(true)
   if(typeof window!=='undefined')window.DshDoctorEntry?.consumeSessionLink(openSession,state.byId)
   renderSessions()
@@ -2920,9 +2938,9 @@ function workspaceOptionsHtml({ all = false, ungrouped = false, root = false, se
       label: rootPath && roots.length > 1 ? `${t('fs.root')} — ${rootPath}` : t('fs.root'),
     }))
   }
-  for (const workspace of workspaceItems()) rows.push({ id: workspace.workspaceId, label: workspaceOptionLabel(workspace) })
+  for (const workspace of workspaceItems()) rows.push({ id: workspace.workspaceId, label: workspaceOptionLabel(workspace), name: workspaceName(workspace) })
   if (ungrouped) rows.push({ id: WORKSPACE_UNGROUPED, label: t('workspace.ungrouped') })
-  return rows.map(row => `<option value="${esc(row.id)}"${row.id === selected ? ' selected' : ''}>${esc(row.label)}</option>`).join('')
+  return rows.map(row => `<option value="${esc(row.id)}"${row.name ? ` data-workspace-name="${esc(row.name)}"` : ''}${row.id === selected ? ' selected' : ''}>${esc(row.label)}</option>`).join('')
 }
 function renderWorkspaceNavigation() {
   const items = workspaceItems()
@@ -2933,7 +2951,7 @@ function renderWorkspaceNavigation() {
   const sessionSelect = $('session-workspace-filter')
   if (sessionSelect) {
     sessionSelect.innerHTML = workspaceOptionsHtml({ all: true, ungrouped: true, selected: state.workspaceFilter })
-    syncCustomSelect(sessionSelect)
+    enhanceCustomSelect(sessionSelect)
   }
   const selectedWorkspace = workspaceById(state.workspaceFilter)
   const pathBox = $('session-workspace-path')
@@ -2949,7 +2967,7 @@ function renderWorkspaceNavigation() {
   if (fsSelect) {
     const selected = state.fs.workspaceId || (state.fs.rootIndex > 0 ? `__fs_root__:${state.fs.rootIndex}` : '')
     fsSelect.innerHTML = workspaceOptionsHtml({ root: true, selected })
-    syncCustomSelect(fsSelect)
+    enhanceCustomSelect(fsSelect)
   }
   if ($('modal-new-session') && !$('modal-new-session').classList.contains('hidden')) renderNewSessionWorkspace()
   return items
@@ -3174,26 +3192,23 @@ function renderSessions() {
       const goal = goalOf(s)
       const pending = (state.approvals.some(a => a.sessionId === s.sessionId) || state.questions.some(q => q.sessionId === s.sessionId)) ? 'pending' : ''
       const queueN = (state.queues[s.sessionId] || []).filter(i => i.placement === 'queued').length
-      const dots = []
-      if (s.running) dots.push('running')
-      if (pending) dots.push('pending')
+      const activity = [pending && t('sessions.statPending'), s.running && t('sessions.running')].filter(Boolean).join(' · ')
       const badge = goal ? `<span class="sc-badge ${goal.phase === 'active' ? 'goal-active' : ''}">${esc(t('sessions.goalBadge', { phase: goal.phase || '?' }))}</span>` : ''
       const queueBadge = queueN ? `<span class="sc-badge">${esc(t('sessions.queueBadge', { n: queueN }))}</span>` : ''
       const archiveButton = archivedSet.has(s.sessionId)
         ? `<button type="button" class="sc-archive-btn" data-unarchive-session="${esc(s.sessionId)}">${esc(t('session.unarchive'))}</button>`
         : `<button type="button" class="sc-archive-btn" data-archive-session="${esc(s.sessionId)}">${esc(t('session.archive'))}</button>`
-      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc(sessionLabelOf(s))}">
+      return `<div class="session-swipe" data-session-swipe data-id="${esc(s.sessionId)}" role="button" tabindex="0" aria-label="${esc([title, activity].filter(Boolean).join(' · '))}">
         <div class="session-card ${state.current === s.sessionId ? 'current' : ''}">
         <div class="sc-title">${isPinned ? '<span class="sc-pin" aria-label="' + esc(t('sessions.pinned')) + '">📌</span> ' : ''}${esc(title)}</div>
         <div class="sc-meta">
-          <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
-          <span>${fmtTime(sessionSortTime(s))}</span>
+          <span class="sc-context">
+            ${activity ? `<span class="sc-activity ${pending || 'running'}">${esc(activity)}</span>` : ''}
+            <span class="sc-workspace" title="${esc(workspace)}">${esc(workspaceTitle)}</span>
+          </span>
+          <span class="sc-time">${fmtTime(sessionSortTime(s))}</span>
         </div>
-        ${dots.length || badge || queueBadge ? `<div class="sc-status">
-          ${dots.length ? `<span class="sc-dot ${dots.join(' ')}"></span>` : ''}
-          ${s.running ? '<span>' + t('sessions.running') + '</span>' : ''}
-          ${badge}${queueBadge}
-        </div>` : ''}
+        ${badge || queueBadge ? `<div class="sc-status">${badge}${queueBadge}</div>` : ''}
         <span class="sc-arrow" aria-hidden="true">›</span>
         </div>
         ${archiveButton}
@@ -3240,8 +3255,7 @@ function renderSessions() {
   })
   list.classList.toggle('workspace-sorted', state.sessionSort === 'workspace')
   const sort = $('session-sort')
-  if (sort) { sort.value = state.sessionSort; syncCustomSelect(sort) }
-  $('home-empty').classList.toggle('hidden', visible.length > 0)
+  if (sort) sort.value = state.sessionSort
   const running = topLevelSessions().filter(s => s.running).length
   const pending = state.approvals.length + state.questions.length
   $('stat-strip').innerHTML = `
@@ -3261,7 +3275,7 @@ async function archiveEmptySessionOnLeave(sessionId, leaving = false) {
     || !state.byId.has(sessionId) || state.byId.get(sessionId)?.running
     || state.sessionActivity?.has(sessionId) || state.pendingPrompts?.has(sessionId)
     || (state.queues[sessionId] || []).length > 0
-    || (state.composerImages || []).length > 0 || !!$('composer-input')?.value?.trim()
+    || (state.composerImages || []).length > 0 || !!state.composerFiles?.items?.().length || !!$('composer-input')?.value?.trim()
   if (!sessionId || emptySessionCleanup.has(sessionId) || protectedSession()) return false
   emptySessionCleanup.add(sessionId)
   try {
@@ -3282,13 +3296,23 @@ function stashComposerDraft(sessionId = state.current) {
   const input = $('composer-input')
   if (!sessionId || !input) return
   const text = input.value
-  if (text) composerDrafts.set(sessionId, text)
-  else composerDrafts.delete(sessionId)
+  globalThis.DshTablet?.storeFiles?.(sessionId,(state.composerImages||[]).map(i=>i.file),
+    (state.composerFiles?.items?.()||[]).map(i=>i.file))
+  const drafts = globalThis.DshTablet?.drafts?.() || composerDrafts
+  if (text) drafts.set(sessionId, text)
+  else drafts.delete(sessionId)
 }
 function restoreComposerDraft(sessionId) {
   const input = $('composer-input')
   if (!input) return
-  const text = composerDrafts.get(sessionId) || ''
+  const saved = globalThis.DshTablet?.takeFiles?.(sessionId)
+  if (saved) {
+    clearComposerImages()
+    state.composerImages = saved.images.map(file=>({id:uuid(),file,url:URL.createObjectURL(file)}))
+    renderComposerImages()
+    state.composerFiles?.restore?.(saved.files)
+  }
+  const text = (globalThis.DshTablet?.drafts?.() || composerDrafts).get(sessionId) || ''
   if (input.value === text) return
   input.value = text
   if (typeof autosize === 'function') autosize(input)
@@ -3313,6 +3337,7 @@ function prefetchSessionHistory(id) {
 }
 
 async function openSession(id) {
+  if (globalThis.DshTablet?.focusExisting?.(id)) return
   globalThis.DshDeviceHub?.opened(id)
   globalThis.DshDiagnostics?.record('session.open',{phase:'start',sessionId:id,server:state.server})
   if (state.current && state.current !== id) {
@@ -3378,7 +3403,7 @@ function shouldDiscardEmptySession(sessionId) {
   const session = state.byId.get(sessionId)
   if (!session || sessionHasPendingActivity(sessionId, session)) return false
   return state.current === sessionId && !state.history.loading && !state.history.renderError
-    && !(state.composerImages || []).length && !$('composer-input')?.value?.trim()
+    && !(state.composerImages || []).length && !state.composerFiles?.items?.().length && !$('composer-input')?.value?.trim()
     && isEmptySessionHistory(state.history)
 }
 
@@ -3390,7 +3415,7 @@ async function closeSession() {
   // Ordinary forks also carry parentSessionId; only a subagent record returns to its parent.
   const parentId = closing?.origin === 'subagent' ? closing.parentSessionId : null
   if (parentId && parentId !== sessionId) {
-    setComposerFullscreen(false);clearComposerImages();hideComposerMenu()
+    setComposerFullscreen(false);hideComposerMenu()
     try { $('composer-image-menu')?.classList?.add('hidden') } catch {}
     return openSession(parentId)
   }
@@ -3429,11 +3454,11 @@ async function closeSession() {
 function bindNativeBack() {
   if (!CAP?.isNativePlatform?.()) return
   try {
-    CAP.Plugins?.App?.addListener?.('appStateChange', ({ isActive }) => {
+    if (!globalThis.DshTablet?.embedded) CAP.Plugins?.App?.addListener?.('appStateChange', ({ isActive }) => {
       if (isActive) onResume()
       else markRealtimeBackgrounded()
     })
-    CAP.Plugins?.App?.addListener?.('backButton', () => {
+    const onBack = () => {
       if (typeof window !== 'undefined' && window.DshSlashSuggestions?.close()) return
       if ($('composer-wrap')?.classList.contains('fs')) { setComposerFullscreen(false); return }
       if (customSelectCurrent) { closeCustomSelect(); return }
@@ -3455,6 +3480,7 @@ function bindNativeBack() {
       if (dialog) { dialog.close(); return }
       const openModal = [...document.querySelectorAll('.modal')].find(m => !m.classList.contains('hidden'))
       if (openModal) { if (openModal.id === 'modal-notes') closeNotesModal(); else if (openModal.id === 'modal-archive') closeArchiveConfirm(); else if (openModal.id === 'modal-rename') closeRenameSession(); else if (openModal.id === 'modal-app-version-warning') closeAppVersionWarning(false); else if (openModal.id === 'modal-scan-live') closeLiveScan(''); else if (openModal.id === 'modal-announcement') { if (state.announcementItems.some(item => item.force)) return; closeAnnouncement(false); return } else openModal.classList.add('hidden'); return }   // 先关弹窗
+      if (globalThis.DshTablet?.back?.()) return
       if (!$('view-settings').classList.contains('hidden')) {
         if ($('settings-home').classList.contains('hidden')) showSettingsHome()
         else showView('view-home')
@@ -3468,7 +3494,9 @@ function bindNativeBack() {
       }
       if ($('view-home').classList.contains('hidden')) { showView('view-home'); return }
       try { CAP.Plugins?.App?.exitApp?.() } catch {}                  // 主页再返回 → 退出(与系统一致)
-    })
+    }
+    if (globalThis.DshTablet?.embedded) globalThis.DshTablet.onBack = onBack
+    else CAP.Plugins?.App?.addListener?.('backButton', onBack)
   } catch {}
 }
 
@@ -3520,11 +3548,16 @@ function updateContextRing() {
 
 function renderSessionSub() {
   const s = state.byId.get(state.current)
-  if (!s) { $('session-sub').textContent = ''; return }
+  const sub = $('session-sub')
+  if (!s) { sub.replaceChildren(); sub.removeAttribute('title'); return }
   const workspace = s.cwd || ''
   const name = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || workspace
-  $('session-sub').textContent = '📁 ' + (name || t('session.noWorkspace')) + '  ›'
-  $('session-sub').title = workspace || t('session.noWorkspace')
+  const computer = personalComputers().find(host => host.active)?.name || t(state.token ? 'groups.drawerLegacy' : 'groups.drawerNoComputer')
+  const folder = name || t('session.noWorkspace')
+  sub.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg>
+    <bdi class="session-computer">${esc(computer)}</bdi><span aria-hidden="true">/</span>
+    <bdi class="session-folder">${esc(folder)}</bdi><span aria-hidden="true">›</span>`
+  sub.title = computer + ' / ' + (workspace || folder)
 }
 
 /** 顶栏状态: 运行中=蓝色流动渐变, 中断/出错=橙红渐变, 空闲=原样式 */
@@ -4003,12 +4036,12 @@ function updateRail(rebuild=false) {
   thumb.style.display=''
   const trackH=Math.max(1,ch-8),thumbH=Math.max(32,ch/sh*trackH),ratio=box.scrollTop/Math.max(1,sh-ch)
   thumb.style.height=thumbH+'px';thumb.style.top=(4+ratio*(trackH-thumbH))+'px'
-  if(rebuild||!historyRailLayout||historyRailLayout.height!==sh||historyRailLayout.width!==box.clientWidth){
+  if(rebuild||!historyRailLayout||historyRailLayout.height!==sh||historyRailLayout.viewport!==ch||historyRailLayout.width!==box.clientWidth){
     const top=box.getBoundingClientRect().top
     const allOffsets=[...box.querySelectorAll('.msg.user')].map(el=>el.getBoundingClientRect().top-top+box.scrollTop)
     const count=Math.min(24,allOffsets.length),offsets=Array.from({length:count},(_,i)=>allOffsets[Math.round(i*(allOffsets.length-1)/Math.max(1,count-1))])
     nodesBox.innerHTML=offsets.map(off=>'<div class="rail-node" data-offset="'+Math.round(off)+'" style="top:'+Math.min(4+trackH,4+off/Math.max(1,sh)*trackH)+'px"></div>').join('')
-    historyRailLayout={height:sh,width:box.clientWidth,offsets}
+    historyRailLayout={height:sh,viewport:ch,width:box.clientWidth,offsets}
   }
   let active=-1;historyRailLayout.offsets.forEach((offset,i)=>{if(offset<=box.scrollTop+60)active=i})
   for(let i=0;i<nodesBox.children.length;i++)nodesBox.children[i].classList.toggle('active',i===active)
@@ -4811,7 +4844,10 @@ async function sendMessage(requestedMode) {
   const mode = typeof requestedMode === 'string' ? requestedMode : composerSendMode()
   if (await sendSessionContent(text, images, mode, files) && composerContext() === context) {
     if (input.value === originalText) { input.value = ''; autosize(input) }
-    if (typeof composerDrafts !== 'undefined' && composerDrafts.get(state.current) === originalText) composerDrafts.delete(state.current)
+    if (typeof composerDrafts !== 'undefined') {
+      const drafts = globalThis.DshTablet?.drafts?.() || composerDrafts
+      if (drafts.get(state.current) === originalText) drafts.delete(state.current)
+    }
     if (state.composerImages.length === images.length && images.every((item, i) => item === state.composerImages[i])) clearComposerImages()
     if (files.length) state.composerFiles?.discard(files)
     if (quoted.length) composerTools?.clearQuotes(quoted.map(quote => quote.id))
@@ -5000,6 +5036,13 @@ function sessionSearchAdapter() {
 function initSessionSearchUi() {
   if (!window.DshSessionSearch) return
   $('group-drawer-search')?.classList.remove('hidden')
+  const shortcut = $('btn-search-sessions')
+  shortcut?.classList.remove('hidden')
+  shortcut?.addEventListener('click', () => {
+    openGroupDrawer(shortcut)
+    setGroupDrawerPanel('search', false)
+    $('session-search-host').querySelector('[data-dr-search-input]')?.focus({ preventScroll: true })
+  })
 }
 
 function refreshDrawerSearch() {
@@ -5210,6 +5253,7 @@ function initReviewFeatures() {
         entries: sessionId => state.current === sessionId ? state.history.visible : [],
       },
       fetchJson: fetchHostChangesJson,
+      onView: view => globalThis.DshTablet?.changes?.(view),
       onSummary: ({ sessionId, seq, turn, total }) => {
         if (sessionId === state.current) forwardTaskEvent(sessionId, { type: 'workspace/changes', seq, data: { turn, total, summaryUpdate: true } })
       },
@@ -5470,7 +5514,7 @@ async function confirmRenameSession() {
 }
 
 function loadSessionPresets(prefix) {
-  return window.DshSessionPresets.open({select:$(prefix+'-agent-preset'),hint:$(prefix+'-agent-preset-hint'),rpc,connection:captureConnection(),rendered:()=>syncCustomSelect($(prefix+'-agent-preset'))})
+  return window.DshSessionPresets.open({select:$(prefix+'-agent-preset'),hint:$(prefix+'-agent-preset-hint'),rpc,connection:captureConnection()})
 }
 async function newSession(preferredWorkspace = '') {
   if (!state.token) { showView('view-settings'); return }
@@ -5492,7 +5536,7 @@ function renderNewSessionWorkspace(preferredId = '') {
   const current = workspaceById(preferredId || select.value)?.workspaceId || items[0]?.workspaceId || ''
   select.innerHTML = workspaceOptionsHtml({ selected: current })
   select.disabled = !items.length
-  syncCustomSelect(select)
+  enhanceCustomSelect(select)
   const workspace = workspaceById(select.value)
   $('new-session-workspace-name').textContent = workspace ? workspaceName(workspace) : ''
   $('new-session-workspace-path').textContent = workspace?.path || ''
@@ -6430,6 +6474,7 @@ function scheduleFsReloadForServer() {
 
 function renderFs(data) {
   $('fs-path').textContent = data.path || '~'
+  $('fs-location-toggle')?.setAttribute('aria-expanded', 'false')
   const list = $('fs-list')
   if (!data.entries.length) {
     list.innerHTML = '<div class="empty">' + t('fs.emptyDir') + '</div>'
@@ -6438,23 +6483,29 @@ function renderFs(data) {
   list.innerHTML = data.entries.map(e => {
     const isDir = e.type === 'dir'
     const preview = !isDir && fsCanPreview(e.name, e.size)
-    return `<div class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}">
-      <span class="fs-ico">${fsIconSvg(isDir)}</span>
+    return `<button type="button" class="fs-row" data-name="${esc(e.name)}" data-type="${esc(e.type)}" data-size="${Number(e.size) || 0}">
+      <span class="fs-ico">${fsIconSvg(isDir, e.name)}</span>
       <span class="fs-meta">
         <span class="fs-name">${esc(e.name)}</span>
         <span class="fs-sub">${isDir ? t('fs.dir') : fmtSize(e.size)} · ${fmtFullTime(e.mtimeMs)}</span>
       </span>
-      <span class="fs-arrow">${isDir || preview ? '›' : '↓'}</span>
-    </div>`
+      ${isDir ? '' : `<span class="ext-sr-only">${esc(t(preview ? 'fs.preview' : 'fs.download'))}</span>`}
+      <svg class="fs-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="${isDir || preview ? 'm9 6 6 6-6 6' : 'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4'}"/>
+      </svg>
+    </button>`
   }).join('')
   list.querySelectorAll('.fs-row').forEach(row =>
     row.addEventListener('click', () => fsOpenEntry(row.dataset.name, row.dataset.type, Number(row.dataset.size))))
 }
 
-function fsIconSvg(isDir) {
-  return isDir
-    ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5h6l2 2H20a1 1 0 0 1 1 1v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7.5a1 1 0 0 1 .5-1Z"/></svg>'
-    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z"/><path d="M14 3.5v4h4M8 13h8M8 16h6"/></svg>'
+function fsIconSvg(isDir, name = '') {
+  const extension = fsPreviewExtension(name)
+  const path = isDir ? 'M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Zm0 3h18'
+    : /^\.(png|jpe?g|gif|webp|svg|avif|heic|bmp)$/.test(extension) ? 'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 17l5-5 4 4 4-5 5 5M9 8h.1'
+    : /^\.(js|jsx|mjs|cjs|ts|tsx|css|html|json|py|java|kt|go|rs|sh|yml|yaml|xml)$/.test(extension) ? 'm7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16'
+    : 'M6 3h8l5 5v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 3v5h5M9 13h6M9 17h4'
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`
 }
 
 function fsOpenEntry(name, type, size = 0) {
@@ -6560,6 +6611,8 @@ function showFsPreviewMode(mode) {
   $('file-preview-rendered').classList.toggle('hidden', !rendered)
   $('file-preview-source-tab').classList.toggle('current', !rendered)
   $('file-preview-rendered-tab').classList.toggle('current', rendered)
+  $('file-preview-source-tab').setAttribute('aria-pressed', String(!rendered))
+  $('file-preview-rendered-tab').setAttribute('aria-pressed', String(rendered))
 }
 function closeFsPreview() {
   fsPreviewGeneration++
@@ -7633,7 +7686,8 @@ async function fetchAnnouncements() {
     renderAnnouncementBoard()
     const seen = readSeenAnnouncements()
     // Decide after the response arrives. A pairing flow or notification may have opened meanwhile.
-    const deferOrdinary = $('first-pair')?.hidden === false || state.history?.fromNotification
+    const deferOrdinary = $('first-pair')?.hidden === false || state.history?.fromNotification ||
+      globalThis.DshDeviceHub?.planning?.() || Date.now() < state.pairNoticeUntil
     const items = normalized.filter(item => !seen[item.id])
       .filter(item => item.force || (!deferOrdinary && !announcementDeferred.has(announcementDeferralKey(item))))
       .sort((a, b) => b.publishedAt - a.publishedAt)
@@ -7668,6 +7722,7 @@ function scheduleStartupNotices(delay = 4000) {
   clearTimeout(startupNoticeTimer)
   startupNoticeTimer = setTimeout(async () => {
     if (isAppVersionWarningOpen()) return
+    if (globalThis.DshDeviceHub?.planning?.()) return
     const shown = await checkAnnouncements()
     if (!shown && state.token && !isAppVersionWarningOpen()) checkUpdate(true)
   }, delay)
@@ -8015,7 +8070,7 @@ async function downloadUpdate(force = false) {
 
 
 /* ---------------- 通知 ---------------- */
-const CAP = window.Capacitor || null
+const CAP = window.Capacitor || globalThis.DshTablet?.platform || null
 const pairedGuard = CAP?.isNativePlatform?.() ? window.DshNetwork?.guardPairedRequests?.((origin, token) =>
   state.servers.find(s => {
     if (!s.pairing || serverToken(s) !== token) return false
@@ -8023,6 +8078,7 @@ const pairedGuard = CAP?.isNativePlatform?.() ? window.DshNetwork?.guardPairedRe
   })) : null
 const pendingNotificationSeen = new Set()
 function notifyPendingRequest(full, title, body) {
+  if (globalThis.DshTablet?.embedded) return
   const bridge = window.NativeBackground
   if (bridge?.handlePendingEvent) {
     bridge.handlePendingEvent(bgBase(), state.token || '', JSON.stringify(full), LS.get('notify', '0') === '1')
@@ -8035,6 +8091,7 @@ function notifyPendingRequest(full, title, body) {
   notify(title, body)
 }
 function clearPendingNotification(payload) {
+  if (globalThis.DshTablet?.embedded) return
   window.NativeBackground?.handlePendingEvent?.(bgBase(), state.token || '', JSON.stringify({ payload }), false)
 }
 
@@ -8323,7 +8380,7 @@ function applyBgConfigFromNative() {
     const v = String(cfg.intervalMin ?? 1)
     const opts = Array.from($('bg-interval')?.options || [])
     if (opts.some(o => o.value === v)) $('bg-interval').value = v
-    syncCustomSelect($('bg-interval'))
+
     if ($('opt-task-done')) $('opt-task-done').checked = cfg.notifyTaskDone !== false
     const status = $('bg-auth-status')
     if (status) {
@@ -8350,6 +8407,7 @@ function saveBgConfig(enabled) {
   return saved
 }
 function syncBgConfig() {
+  if (globalThis.DshTablet?.embedded) return
   if (state.token && bgBridge()?.saveBackgroundConfig) saveBgConfig(!!$('opt-bg-poll')?.checked)
   void syncPeakReminders()
 }
@@ -9083,6 +9141,7 @@ function showView(id, pluginRoute = 'manage') {
   if (id === 'view-plugins') openPluginPage(pluginRoute)
   else window.DshExtensions?.close()
   if (id === 'view-settings') showSettingsHome()
+  globalThis.DshTablet?.view?.(id)
   if(id==='view-activity')startOverviewDetection(true);else {overviewDetector?.pause();overviewPulse?.pause()}
 }
 
@@ -9092,6 +9151,7 @@ function showSettingsHome() {
   if (!home) return
   home.classList.remove('hidden')
   for (const name of SETTINGS_GROUPS) $('settings-page-' + name)?.classList.add('hidden')
+  globalThis.DshTablet?.settingsHome?.()
   window.scrollTo(0, 0)
 }
 function showSettingsPage(name) {
@@ -9104,6 +9164,7 @@ function showSettingsPage(name) {
     openSections?.forEach(section => { section.open = false })
   }
   window.scrollTo(0, 0)
+  globalThis.DshTablet?.settings?.(name)
   if (name === 'notify') applyBgConfigFromNative()
   if (name === 'model') void loadModelSettings()
   if (name === 'general' && typeof initTurnDiffSetting === 'function') initTurnDiffSetting()
@@ -9120,6 +9181,7 @@ function renderFirstPair() {
 function updateConn() {
   renderFirstPair()
   globalThis.DshDeviceHub?.refresh()
+  globalThis.DshTablet?.status?.()
   state.composerFiles?.refresh()
   overviewDetector?.observe()
   const el = $('conn-badge')
@@ -9422,126 +9484,155 @@ async function decodeQrDataUrl(dataUrl) {
   return code?.data || ''
 }
 
-let liveScanStream = null
-let liveScanTimer = null
-let liveScanResolve = null
-let liveScanCanvas = null
-let liveScanContext = null
-let liveScanCancelled = false
-let liveScanDetector = null
-let liveScanBusy = false
-let liveScanWorker = null
-let liveScanWorkerUrl = ''
-let liveScanWorkerResolve = null
+// 每次打开独立持有摄像头和解码任务。取消后即使旧帧迟到，也不能导入它或关闭新窗口。
+let liveScan = null
+const liveScanGallery = Symbol('gallery')
 
-function stopLiveScanWorker() {
-  liveScanWorkerResolve?.('')
-  liveScanWorkerResolve = null
-  liveScanWorker?.terminate()
-  liveScanWorker = null
-  if (liveScanWorkerUrl) URL.revokeObjectURL(liveScanWorkerUrl)
-  liveScanWorkerUrl = ''
+function stopLiveScanWorker(scan) {
+  scan.worker?.terminate()
+  scan.worker = null
+  if (scan.workerUrl) URL.revokeObjectURL(scan.workerUrl)
+  scan.workerUrl = ''
 }
 
-function startLiveScanWorker() {
+function startLiveScanWorker(scan) {
   if (!window.Worker || !window.Blob || !window.URL?.createObjectURL) return
   try {
-    const sourceUrl = new URL('jsqr.min.js', document.baseURI).href
+    const sourceUrl = new URL(jsqrAssetUrl(), document.baseURI).href
     const workerSource = `
-      let loaded = false
       self.onmessage = event => {
         try {
-          if (!loaded) {
-            self.importScripts(${JSON.stringify(sourceUrl)})
-            loaded = true
-          }
-          const { data, width, height } = event.data || {}
-          const code = self.jsQR?.(data, width, height, { inversionAttempts: 'attemptBoth' })
+          if (!self.jsQR) self.importScripts(${JSON.stringify(sourceUrl)})
+          const { data, width, height } = event.data
+          const code = self.jsQR(data, width, height, { inversionAttempts: 'attemptBoth' })
           self.postMessage({ raw: code?.data || '' })
-        } catch (error) {
-          self.postMessage({ raw: '', error: String(error?.message || error) })
+        } catch {
+          self.postMessage({ error: true })
         }
       }
     `
-    liveScanWorkerUrl = URL.createObjectURL(new Blob([workerSource], { type: 'application/javascript' }))
-    liveScanWorker = new Worker(liveScanWorkerUrl)
-    liveScanWorker.onmessage = event => {
-      const resolve = liveScanWorkerResolve
-      liveScanWorkerResolve = null
-      resolve?.(event.data?.raw || '')
-    }
-    liveScanWorker.onerror = () => {
-      const resolve = liveScanWorkerResolve
-      liveScanWorkerResolve = null
-      resolve?.('')
-      stopLiveScanWorker()
-    }
+    scan.workerUrl = URL.createObjectURL(new Blob([workerSource], { type: 'application/javascript' }))
+    scan.worker = new Worker(scan.workerUrl)
   } catch {
-    stopLiveScanWorker()
+    stopLiveScanWorker(scan)
   }
 }
 
-function closeLiveScan(result = '') {
-  liveScanCancelled = true
-  if (liveScanTimer) clearTimeout(liveScanTimer)
-  liveScanTimer = null
-  if (liveScanStream) liveScanStream.getTracks().forEach(track => track.stop())
-  liveScanStream = null
-  liveScanDetector = null
-  stopLiveScanWorker()
-  const video = $('scan-live-video')
-  if (video) video.srcObject = null
-  $('modal-scan-live')?.classList.add('hidden')
-  const resolve = liveScanResolve
-  liveScanResolve = null
-  resolve?.(result)
+function closeLiveScan(result = '', error = null) {
+  const scan = liveScan
+  if (!scan) return
+  liveScan = null
+  clearTimeout(scan.timer)
+  clearTimeout(scan.hintTimer)
+  scan.cancelDecode?.()
+  stopLiveScanWorker(scan)
+  scan.stream?.getTracks().forEach(track => track.stop())
+  scan.video.srcObject = null
+  $('modal-scan-live').classList.add('hidden')
+  if (error) scan.reject(error)
+  else scan.resolve(result)
 }
 
-async function scanLiveFrame() {
-  if (!liveScanResolve) return
-  const video = $('scan-live-video')
-  if (!video || video.readyState < 2 || !video.videoWidth || !liveScanContext) {
-    liveScanTimer = setTimeout(scanLiveFrame, 180)
-    return
-  }
-  if (liveScanBusy) return
-  liveScanBusy = true
+// 逐帧串行等待，系统检测器或 Worker 没有响应时也能继续走本地解码。
+async function waitLiveDecode(scan, pending, ms) {
+  let timer
   try {
-    let raw = ''
-    if (liveScanDetector) {
-      const codes = await liveScanDetector.detect(video)
-      raw = codes?.[0]?.rawValue || ''
-    } else {
-      // 只解码取景框中央区域，避免在低端手机上对整幅高分辨率画面反复二值化。
-      const side = Math.floor(Math.min(video.videoWidth, video.videoHeight) * 0.64)
-      const sx = Math.floor((video.videoWidth - side) / 2)
-      const sy = Math.floor((video.videoHeight - side) / 2)
-      const maxSide = 480
-      const scale = Math.min(1, maxSide / Math.max(1, side))
-      const w = Math.max(1, Math.round(side * scale))
-      const h = w
-      if (liveScanCanvas.width !== w || liveScanCanvas.height !== h) {
-        liveScanCanvas.width = w
-        liveScanCanvas.height = h
+    return await Promise.race([pending, new Promise((resolve, reject) => {
+      scan.cancelDecode = () => resolve(null)
+      timer = setTimeout(() => reject(new Error('QR decode timeout')), ms)
+    })])
+  } finally {
+    clearTimeout(timer)
+    scan.cancelDecode = null
+  }
+}
+
+async function decodeLiveFrame(scan) {
+  const { video, canvas, context } = scan
+  // 通常只扫描取景框；每三次保留一次完整画面，避免大码和偏离中心的定位点被切掉。
+  const full = ++scan.jsFrames % 3 === 0
+  const side = Math.floor(Math.min(video.videoWidth, video.videoHeight) * 0.64)
+  const sw = full ? video.videoWidth : side
+  const sh = full ? video.videoHeight : side
+  const sx = Math.floor((video.videoWidth - sw) / 2)
+  const sy = Math.floor((video.videoHeight - sh) / 2)
+  const maxSide = full ? (scan.worker ? 960 : 720) : 480
+  const scale = Math.min(1, maxSide / Math.max(1, sw, sh))
+  const w = Math.max(1, Math.round(sw * scale))
+  const h = Math.max(1, Math.round(sh * scale))
+  if (canvas.width !== w) canvas.width = w
+  if (canvas.height !== h) canvas.height = h
+  context.drawImage(video, sx, sy, sw, sh, 0, 0, w, h)
+  const { data } = context.getImageData(0, 0, w, h)
+  const worker = scan.worker
+  if (!worker) return window.jsQR?.(data, w, h, { inversionAttempts: 'attemptBoth' })?.data || ''
+  try {
+    const reply = new Promise((resolve, reject) => {
+      worker.onmessage = event => event.data?.error ? reject(new Error('QR worker failed')) : resolve(event.data?.raw || '')
+      worker.onerror = worker.onmessageerror = reject
+      worker.postMessage({ data, width: w, height: h }, [data.buffer])
+    })
+    return await waitLiveDecode(scan, reply, 2000)
+  } catch {
+    // 缓冲区已转移，下一帧改在主线程重新取图。
+    stopLiveScanWorker(scan)
+    return ''
+  }
+}
+
+async function scanLiveFrame(scan) {
+  if (liveScan !== scan) return
+  const { video } = scan
+  try {
+    if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+      let raw = ''
+      if (scan.detector) {
+        try {
+          const codes = await waitLiveDecode(scan, scan.detector.detect(video), 1000)
+          raw = codes?.[0]?.rawValue || ''
+        } catch { scan.detector = null }
+        if (liveScan !== scan) return
       }
-      liveScanContext.drawImage(video, sx, sy, side, side, 0, 0, w, h)
-      const imageData = liveScanContext.getImageData(0, 0, w, h)
-      if (liveScanWorker) {
-        raw = await new Promise(resolve => {
-          liveScanWorkerResolve = resolve
-          liveScanWorker.postMessage({ data: imageData.data, width: w, height: h }, [imageData.data.buffer])
-        })
-      } else {
-        raw = window.jsQR?.(imageData.data, w, h, { inversionAttempts: 'attemptBoth' })?.data || ''
-      }
+      // 有些 WebView 声称支持 QR 却一直返回空数组。保留系统检测，同时隔帧尝试 jsQR。
+      if (!raw && (!scan.detector || ++scan.misses % 2 === 0)) raw = await decodeLiveFrame(scan)
+      if (raw && liveScan === scan) return closeLiveScan(raw)
     }
-    if (raw && liveScanResolve) return closeLiveScan(raw)
   } catch {
     // 摄像头帧在切后台或权限切换时可能暂时不可读，下一帧继续即可。
-  } finally {
-    liveScanBusy = false
   }
-  if (liveScanResolve) liveScanTimer = setTimeout(scanLiveFrame, 180)
+  if (liveScan === scan) scan.timer = setTimeout(() => scanLiveFrame(scan), 180)
+}
+
+async function startLiveCamera(scan) {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: {
+      facingMode: { ideal: 'environment' },
+      width: { ideal: 960, max: 1280 },
+      height: { ideal: 720, max: 1280 },
+      frameRate: { ideal: 24, max: 30 }
+    }
+  })
+  if (liveScan !== scan) {
+    stream.getTracks().forEach(track => track.stop())
+    return
+  }
+  scan.stream = stream
+  scan.video.srcObject = stream
+  await scan.video.play()
+  if (liveScan !== scan) return
+  $('scan-live-status').textContent = t('scan.liveHint')
+  scan.hintTimer = setTimeout(() => {
+    if (liveScan === scan) $('scan-live-status').textContent = t('scan.liveRetry')
+  }, 6000)
+  try {
+    if (window.BarcodeDetector) scan.detector = new window.BarcodeDetector({ formats: ['qr_code'] })
+  } catch { scan.detector = null }
+  scan.canvas = document.createElement('canvas')
+  scan.context = scan.canvas.getContext('2d', { willReadFrequently: true })
+  if (!scan.context) throw new Error(t('scan.decodeUnsupported'))
+  startLiveScanWorker(scan)
+  void scanLiveFrame(scan)
 }
 
 /** 打开持续取帧的本地摄像头扫码；返回 undefined 表示当前 WebView 不支持实时摄像头。 */
@@ -9555,54 +9646,20 @@ async function scanPairLive() {
   const camera = CAP.Plugins?.Camera
   const perm = await camera?.requestPermissions?.({ permissions: ['camera'] })
   if (perm && perm.camera !== 'granted') throw new Error(t('scan.permissionDenied'))
-  liveScanCancelled = false
+  if (liveScan) return ''
   modal.classList.remove('hidden')
   $('scan-live-status').textContent = t('scan.liveStarting')
-  try {
-    liveScanStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 960, max: 1280 },
-        height: { ideal: 720, max: 1280 },
-        frameRate: { ideal: 24, max: 30 }
-      }
+  return new Promise((resolve, reject) => {
+    const scan = { video, resolve, reject, misses: 0, jsFrames: 0 }
+    liveScan = scan
+    startLiveCamera(scan).catch(error => {
+      if (liveScan === scan) closeLiveScan('', error)
     })
-    if (liveScanCancelled) {
-      liveScanStream.getTracks().forEach(track => track.stop())
-      liveScanStream = null
-      return ''
-    }
-    video.srcObject = liveScanStream
-    await video.play()
-    $('scan-live-status').textContent = t('scan.liveHint')
-    try {
-      if (window.BarcodeDetector) {
-        const formats = await window.BarcodeDetector.getSupportedFormats?.()
-        if (!formats || formats.includes('qr_code')) liveScanDetector = new window.BarcodeDetector({ formats: ['qr_code'] })
-      }
-    } catch { liveScanDetector = null }
-    liveScanCanvas = document.createElement('canvas')
-    liveScanContext = liveScanCanvas.getContext('2d', { willReadFrequently: true })
-    if (!liveScanContext) throw new Error(t('scan.decodeUnsupported'))
-    startLiveScanWorker()
-    return await new Promise(resolve => {
-      liveScanResolve = resolve
-      scanLiveFrame()
-    })
-  } catch (e) {
-    closeLiveScan('')
-    throw e
-  } finally {
-    liveScanCanvas = null
-    liveScanContext = null
-    liveScanDetector = null
-    liveScanBusy = false
-  }
+  })
 }
 
 /** App 内扫码优先使用实时摄像头取帧；不支持时回退到官方 Camera 拍照/相册 + jsQR。 */
-async function scanPair(source) {
+async function scanPair(source, upgrade) {
   if (!CAP?.isNativePlatform?.()) {
     toast(t('scan.browserHint'), 'err')
     return
@@ -9610,9 +9667,10 @@ async function scanPair(source) {
   if (source === 'CAMERA') {
     try {
       const liveRaw = await scanPairLive()
+      if (liveRaw === liveScanGallery) return scanPair('PHOTOS')
       if (liveRaw !== undefined) {
         if (!liveRaw) return toast(t('scan.cancelled'), 'ok')
-        if (await globalThis.DshDeviceHub?.scan(liveRaw)) return
+        if (await globalThis.DshDeviceHub?.scan(liveRaw, false, upgrade)) return
         if (applyPairUrl(liveRaw)) {
           if (globalThis.DshDeviceHub?.paired()) return
           openStreams()
@@ -9644,7 +9702,7 @@ async function scanPair(source) {
     if (!photo?.dataUrl) { toast(t('scan.noPhoto'), 'err'); return }
     const raw = await decodeQrDataUrl(photo.dataUrl)
     if (!raw) { toast(t('scan.noQr'), 'err'); return }
-    if (await globalThis.DshDeviceHub?.scan(raw)) return
+    if (await globalThis.DshDeviceHub?.scan(raw, false, upgrade)) return
     if (applyPairUrl(raw)) {
       if (globalThis.DshDeviceHub?.paired()) return
       openStreams()
@@ -10033,6 +10091,13 @@ function bindSessionDialogs() {
     observer.observe(wrap)
     observer.observe($('session-head'))
     observer.observe($('session-sub'))
+    const history = $('history')
+    new ResizeObserver(() => {
+      if (history.clientHeight && !conversationView?.paused) {
+        conversationView?.resizeViewport()
+        updateRail()
+      }
+    }).observe(history)
   }
   const actions=$('session-actions'), info=$('session-info');
   $('btn-session-more').addEventListener('click',()=>{if(typeof refreshSessionAdminActions === 'function')refreshSessionAdminActions();actions.showModal()});
@@ -10422,6 +10487,7 @@ function bindUi() {
   $('btn-scan-camera').addEventListener('click', () => scanPair('CAMERA'))
   $('btn-scan-gallery').addEventListener('click', () => scanPair('PHOTOS'))
   $('scan-live-cancel')?.addEventListener('click', () => closeLiveScan(''))
+  $('scan-live-gallery')?.addEventListener('click', () => closeLiveScan(liveScanGallery))
   $('modal-scan-live')?.addEventListener('click', e => { if (e.target === $('modal-scan-live')) closeLiveScan('') })
   if (window.DshWebSession) {
     $('btn-change-token').removeAttribute('data-i18n')
@@ -10659,6 +10725,9 @@ function bindUi() {
 
   // 文件页
   $('fs-up').addEventListener('click', fsUp)
+  $('fs-location-toggle').addEventListener('click', ({ currentTarget }) => {
+    currentTarget.setAttribute('aria-expanded', String(currentTarget.getAttribute('aria-expanded') !== 'true'))
+  })
   $('fs-new-workspace').addEventListener('click', openWorkspaceModal)
   $('fs-refresh').addEventListener('click', () => { toast(t('common.refreshing')); loadFs() })
   $('fs-upload-btn').addEventListener('click', () => $('fs-file-input').click())
@@ -10674,15 +10743,22 @@ function bindUi() {
   bindRail()
   window.DshImagePreview?.configure?.({ resolvePath: chatImageRequest, resolveAttachment: chatImageAttachment, capture: captureChatImage, save: saveChatImage })
 
-  for (const id of ['history', 'question-body']) window.DshChatFiles?.bind($(id), () => {
-    const c=captureConnection(),sessionId=id==='history'?state.current:state.questionModal?.sessionId
-    return { ...c,sessionId,cwd:sessionCwd(state.byId.get(sessionId)),native:!!CAP?.isNativePlatform?.(),headers:{authorization:'Bearer '+c.token,...clientIdHeaders()},notice:toast,preview:(path,name)=>window.DshWorkflow?.preview({...c,headers:{authorization:'Bearer '+c.token}},path,name),
-      valid:()=>c.valid()&&sessionId===(id==='history'?state.current:state.questionModal?.sessionId) }
-  })
+  bindChatFiles($('history'))
+  bindChatFiles($('question-body'), () => state.questionModal?.sessionId)
   initCustomSelects()
 
   $('btn-history-latest').addEventListener('click',()=>{getConversationView().latest();if(state.history.tailEvicted)void loadHistory(true)})
   $('history').addEventListener('load',()=>updateRail(true),true)
+}
+
+function bindChatFiles(target, current = () => state.current) {
+  window.DshChatFiles?.bind(target, () => {
+    const c = captureConnection(), sessionId = current()
+    return { ...c, sessionId, cwd:sessionCwd(state.byId.get(sessionId)), native:!!CAP?.isNativePlatform?.(),
+      headers:{authorization:'Bearer '+c.token,...clientIdHeaders()}, notice:toast,
+      preview:(path,name)=>window.DshWorkflow?.preview({...c,headers:{authorization:'Bearer '+c.token}},path,name),
+      valid:()=>c.valid() && sessionId === current() }
+  })
 }
 
 /* App 内真实系统栏 inset(刘海/状态栏/手势条) */
@@ -10700,6 +10776,20 @@ function applyNativeInsets() {
 window.addEventListener('dsh-native-insets', applyNativeInsets)
 
 async function boot() {
+  // A second pane runs its own real session runtime, never another app startup.
+  if (globalThis.DshTablet?.embedded) {
+    Object.assign(state, globalThis.DshTablet.connection())
+    bindUi()
+    initBcFeatures()
+    bindNativeBack()
+    overviewStarting = false
+    showView('view-home')
+    updateConn()
+    openStreams()
+    await Promise.all([refreshAll(), refreshHostDescription()])
+    void globalThis.DshTablet?.ready?.()
+    return
+  }
   initToken()
   bindUi()
   if (typeof initBcFeatures === 'function') initBcFeatures()
@@ -10739,6 +10829,7 @@ async function boot() {
   initTurnDiffSetting()
   pendingNavigationReady = true
   void openPendingNavigation()
+  if (!pendingNavigationBusy && !doctorSessionHandoff && !state.current) void globalThis.DshTablet?.ready?.()
   window.dispatchEvent(new Event('dsh-relay-activation'))
 }
 
@@ -10837,6 +10928,15 @@ function mountWorkflow() {
     },
   })
   mountDeviceHub()
+  globalThis.DshTablet?.mount({
+    state, hosts:personalComputers, show:showView, settings:showSettingsPage, stash:stashComposerDraft,
+    drafts:composerDrafts, diff:turnDiffController, native:!!CAP?.isNativePlatform?.(), english:()=>I18N.lang === 'en',
+    background:markRealtimeBackgrounded, bindChatFiles, open:openSession, select:selectPersonalHost, refresh:refreshSessions,
+    key:()=>state.token ? connectionCacheKey('draft') : '', clearImages:clearComposerImages,
+    stamp:(key,id)=>cacheKeyFor('tablet',[key,id]), status:()=>connectionSnapshot().primary,
+    statusLabel:key=>DshNetwork.connectionLabel(key,I18N.lang === 'en'), retry:recoverRealtime,
+    warn:message=>toast(message,'err')
+  })
 }
 
 function importPersonalTree(tree) {
@@ -10896,6 +10996,12 @@ function mountDeviceHub() {
     .map(s => ({ id:s.sessionId, title:sessionLabelOf(s), running:!!s.running }))
   window.DshDeviceHub?.mount({
     state, first:renderFirstPair, show:showView, select:selectPersonalHost, importTree:importPersonalTree,
+    upgrade: CAP?.isNativePlatform?.() && !doctorSessionHandoff && !globalThis.DshTablet?.embedded ? {
+      seen: () => LS.get('deviceTreeIntroV1') === '1',
+      mark: () => LS.set('deviceTreeIntroV1','1'),
+      scan: (source,plan) => scanPair(source,plan),
+      resume: () => scheduleStartupNotices()
+    } : null,
     name:() => phoneModelLabel() || (I18N.lang === 'en' ? 'My phone' : '我的手机'),
     scope:personalHostScope, advanced:openAdvancedConnections,
     forget:key => LS.del(key),
@@ -10925,7 +11031,12 @@ function mountDeviceHub() {
     },
     apply:applyPairUrl, connect:() => { openStreams(true); void refreshAll() },
     refresh:refreshAll, reload:refreshSessions, open:openSession, warn:msg => toast(msg,'err'),
-    success:() => toast(I18N.lang === 'en' ? 'Connected' : '已连接电脑','ok'),
+    success:() => {
+      // Let the user see the result before an ordinary poll can cover it.
+      // Nothing is marked as read and forced announcements still take priority.
+      state.pairNoticeUntil = Date.now() + 15000
+      toast(I18N.lang === 'en' ? 'Connected' : '已连接电脑','ok')
+    },
     restore:filter => { state.workspaceFilter=filter; renderWorkspaceNavigation(); renderSessions() }
   })
 }
@@ -11025,7 +11136,11 @@ globalThis.DshFileInbox?.mount({ capture: captureConnection, url: apiUrl,
   sessionTitle: id => sessionTitleValue(state.byId.get(id)), openFiles: () => showView('view-files'),
   headers: connection => ({ authorization: 'Bearer ' + connection.token, 'x-dsh-remote-client': CAP?.isNativePlatform?.() ? 'app' : 'web', ...clientIdHeaders() }),
   native: () => CAP?.isNativePlatform?.() ? window.NativeFile : null })
-globalThis.DshSessionDeck?.mount({ context: () => ({ sessionId: state.current, inChat: !$('view-session').classList.contains('hidden') }) })
+globalThis.DshSessionDeck?.mount({
+  mobile: true,
+  onViewportChange: () => conversationView?.resizeViewport(),
+  context: () => ({ sessionId: state.current, inChat: !$('view-session').classList.contains('hidden') }),
+})
 globalThis.DshApprovalSummary?.mount({ capture: captureConnection, items: () => state.approvals,
   url: (connection, path) => connection.server + path,
   headers: connection => ({ authorization: 'Bearer ' + connection.token, ...clientIdHeaders() }) })
@@ -11052,9 +11167,10 @@ globalThis.DshCua?.mount({
   },
 })
 
-globalThis.DshCacheUpgrade?.mount({
+if (!globalThis.DshTablet?.embedded) globalThis.DshCacheUpgrade?.mount({
   scopes:()=>state.servers.flatMap(server=>connectionCacheReadKeys('history',server.url,serverToken(server))),
   safe:()=>!window.DSHTheme?.isPicking?.()&&!state.current&&!state.approvals.length&&!state.questions.length&&!composerSending
+    &&!document.querySelector('.pad-secondary')
     &&![...document.querySelectorAll('textarea,input:not([type="checkbox"]):not([type="radio"])')].some(input=>input.getBoundingClientRect().width&&input.value)
     &&!document.querySelector('[data-transfer-id]')&&!state.sessions.some(session=>session.running)
 })

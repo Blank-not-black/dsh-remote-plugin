@@ -97,7 +97,21 @@ window.__ModuleLoader__.load({
         --ok:light-dark(#0c7653,#66d9ae);--warn:light-dark(#9a5204,#ffc16f);--red:light-dark(#b0323d,#ff959b);
         font:inherit;font-size:14px;line-height:1.5;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;
         color:var(--dsw-alias-label-primary,inherit);-webkit-app-region:no-drag;container-type:inline-size;padding:0 0 8px}
-      .dsr-phone .owner-code {font:600 clamp(18px,6cqi,26px) monospace;letter-spacing:.08em;user-select:all;text-align:center}
+      .dsr-phone :is(.owner-review,.owner-setup) {--dim:var(--dsw-alias-label-secondary,light-dark(#546277,#b4bfd0))}
+      .dsr-phone .owner-code {font:650 clamp(22px,7cqi,32px)/1.25 ui-monospace,Consolas,monospace;letter-spacing:.18em;
+        user-select:all;text-align:center;padding:10px 16px 10px calc(16px + .18em);border-radius:10px;
+        background:color-mix(in srgb,var(--blue) 9%,transparent);color:var(--dsw-alias-label-primary,inherit)}
+      .dsr-phone .owner-setup {display:grid;gap:12px}
+      .dsr-phone .owner-setup .row {align-items:flex-start;padding-block:15px}
+      .dsr-phone .owner-setup .fill small,.dsr-phone .owner-review small {font-size:13px;line-height:1.6}
+      .dsr-phone .owner-setup .primary,.dsr-phone .owner-review button {min-height:40px}
+      .dsr-phone .owner-setup .primary {justify-self:start;min-width:152px}
+      .dsr-phone .owner-review {display:flex;flex-direction:column;align-items:center;gap:12px;padding-block:8px}
+      .dsr-phone .owner-review>b {font-size:18px;text-align:center}
+      .dsr-phone .owner-review .note {width:100%;gap:6px}
+      .dsr-phone .owner-review>.line {justify-content:flex-end;width:100%}
+      .dsr-phone .owner-review summary {min-height:36px;line-height:36px}
+      @container(max-width:380px){.dsr-phone .owner-setup .primary {justify-self:stretch}}
       .eg,.doctor-overlay {--dsr-line:var(--dsw-alias-border-secondary,#8885);--dsr-panel:Canvas;--dsr-panel-2:var(--dsw-alias-interactive-bg-hover,#8192ac12);--dsr-text:CanvasText;--dsr-muted:var(--dsw-alias-label-secondary,GrayText);--dsr-accent:var(--dsw-alias-state-business-primary,#3169df);--dsr-bg:Canvas;--dsr-danger:light-dark(#b0323d,#ff959b);-webkit-app-region:no-drag}
       .eg :is(button,select,input,textarea),.doctor-overlay :is(button,select,input,textarea) {font:inherit}
       .dsr-phone .box.owner-host {padding:12px}
@@ -226,6 +240,8 @@ window.__ModuleLoader__.load({
     }
 
     const errors = {
+      USE_PRIMARY: '已有多台电脑，请从管理电脑重新加入。', BACKUP_REQUIRED: '设备发生变化，请重新备份本机并生成迁移请求。',
+      REVIEW_REQUIRED: '请重新核对迁入账户后再确认。', INVALID_KIT: '备份内容或恢复密钥不匹配，请重新粘贴。',
       TREE_UNSUPPORTED: '当前网关不支持设备树，请在网关与版本中更新或重启。', INVALID_TREE: '无法核对设备树，请检查请求或回执并重试。',
       TREE_DAMAGED: '本机设备树无法读取，已停止写入，请保留原文件。', INVALID_WALLET: '原办理凭证格式不正确。',
       ACCOUNT_MISMATCH: '设备树不属于此账户，已停止合并。', EXPIRED: '加入请求已过期，请在新电脑重新生成。', ALREADY_LINKED: '这台电脑已加入设备树，请同步设备。',
@@ -800,15 +816,18 @@ window.__ModuleLoader__.load({
         if (pair.status === 'approved') return div('hero stack', glyph('phone', 32), h('b', null, '已授权 ' + pair.name),
           sub('等待手机取回连接信息。请保持手机联网。'))
         const role = form.role || pair.role
-        return div('hero stack', glyph('phone', 32), h('b', null, pair.name + ' 请求连接'),
-          sub('请核对手机上显示的设备标识'), h('output', { className: 'owner-code' }, pair.device.slice(-6).toUpperCase()),
+        return div('owner-review', div('mark', glyph('phone', 23)), h('b', null, pair.name + ' 请求连接'),
+          sub('核对手机上的六位标识，一致后允许连接。'), h('output', { className: 'owner-code', 'aria-label': '设备标识' }, pair.device.slice(-6).toUpperCase()),
           div('note stack', h('b', null, pair.join ? '将这台电脑加入手机的个人设备' : roleName[role]),
             sub(pair.join ? '这台电脑将能管理个人设备和已购服务。' : role === 'manager' ? '可访问你的电脑、批准新设备、撤销授权和管理服务。' :
               role === 'personal' ? '可访问你的个人电脑，不能管理其他设备。' : '仅可访问这台电脑。'),
-            !pair.known && !pair.join && h('details', null, h('summary', null, '更改权限'),
+            !pair.join && pair.roster && sub(pair.known && !pair.upgrade ? '已识别这台设备，将沿用原有权限，不会重复添加。' :
+              pair.roster.soleController && pair.role === 'manager' ? '这是唯一的控制设备，建议设为管理设备。' :
+                '确认后共有 ' + pair.roster.controllers + ' 台控制设备，含离线设备。'),
+            (!pair.known || pair.upgrade) && !pair.join && h('details', null, h('summary', null, '更改权限'),
               div('line', ...Object.keys(roleName).map(r => btn(roleName[r], () => change({ form: { role: r } }), role === r ? 'primary' : ''))))),
           div('line', btn('拒绝', () => updatePersonalPair(code, 'deny')),
-            btn(pair.join ? '允许加入' : pair.known ? '允许连接' : '允许并设为' + roleName[role], () => updatePersonalPair(code, role), 'primary')))
+            btn(pair.join ? '允许加入' : pair.known && !pair.upgrade ? '允许连接' : '允许并设为' + roleName[role], () => updatePersonalPair(code, role), 'primary')))
       }
       function downloadApp() {
         go('download')
@@ -833,7 +852,11 @@ window.__ModuleLoader__.load({
         run(read ? 'panel' : 'submit', 'ownerTree', { operation, confirm: !read, ...payload }, reply => {
           const now = current.current
           if (document.hidden || now.page !== 'owner' || !now.data?.local || !now.data.running) return
-          if (reply.result) {
+          if (operation === 'exportKit' && reply.archive && reply.key) {
+            change({ secret: { type: 'kit', text: reply.key, archive: reply.archive, until: started + 120000 }, form: {}, confirm: null, info: '' })
+          } else if (operation === 'reviewMove' && reply.target) {
+            change({ secret: { type: 'review', target: reply.target, hosts: reply.hosts, response: payload.response, until: started + 120000 }, confirm: null })
+          } else if (reply.result) {
             const duration = operation === 'backup' ? 60000 : 600000
             change({ secret: { type: operation, text: reply.result, until: started + duration }, form: {}, confirm: null, info: '' })
           } else {
@@ -845,10 +868,25 @@ window.__ModuleLoader__.load({
       function privateValue() {
         const secret = state.secret
         if (!secret) return null
+        if (secret.type === 'kit') return div('note stack',
+          h('b', null, '1 · 单独保存加密备份和恢复密钥'),
+          sub('请把两份内容分别保存在安全的位置。两分钟后隐藏，切勿分享。'),
+          btn('复制加密备份', () => copy(secret.archive, '请保存加密备份，然后单独保存恢复密钥。')),
+          btn('复制恢复密钥', () => copy(secret.text, '请将恢复密钥单独保存并清空剪贴板。')),
+          btn('已保存，关闭', () => change({ secret: null })),
+          verify('move', '继续迁入其他设备树', '仅当这台电脑是独立的一棵树时才需要迁移。请确认已分开保存备份和密钥。', () => treeRequest('prepareMove')))
+        if (secret.type === 'review') return div('note stack',
+          h('b', null, '3 · 核对主账户尾号 ' + secret.target.slice(-8)),
+          sub('将加入 ' + secret.hosts.join('、')),
+          sub('迁入后请在管理手机重新扫码并同步。此电脑的云同步将关闭。'),
+          verify('moveFinal', '迁入主账户', '原设备树将被替换，旧手机授权失效。订单、独立访问密钥和中转服务不会转移。请保留原备份。', () =>
+            treeRequest('finishMove', { response: secret.response }, '已迁入。请用主账户的管理手机重新扫码并同步。'), false, 'danger'),
+          btn('取消迁移', () => change({ secret: null, form: {}, confirm: null })))
         const label = {
-          prepare: '新电脑请求', approve: '加入回执', backup: '办理凭证', key: '访问凭证',
+          prepareMove: '迁移请求', prepare: '新电脑请求', approve: '加入回执', backup: '办理凭证', key: '访问凭证',
         }[secret.type]
         const hint = {
+          prepareMove: '2 · 到主电脑的「我的设备 → 添加电脑」粘贴请求，取得回执后回到这里核对。10 分钟内有效。',
           prepare: '在已有电脑的「我的设备 → 添加电脑」粘贴，取得回执后在下方完成加入。请求有效期 10 分钟。',
           approve: '把回执粘贴到发出请求的那台电脑，须在申请后 10 分钟内完成。',
           backup: '请妥善保管，以便恢复已购买的服务。60 秒后自动隐藏。',
@@ -871,9 +909,21 @@ window.__ModuleLoader__.load({
         const wallet = form.wallet?.trim() || ''
         const nameField = input('name', '电脑名称', { maxLength: 64, placeholder: data.hostname || '默认使用本机名称' })
         if (!tree.configured) return div('stack',
-          div('hero stack', glyph('phone', 32), h('b', null, '把手机加入我的设备'),
-            sub('扫码后在这里确认。首台手机默认可管理设备，云同步默认关闭。'),
-            btn('连接手机', connect, 'primary', 'qr')),
+          div('owner-setup',
+            div('fill', h('b', null, '规划我的设备'), sub('保留旧版连接，直连和中转按电脑归类。')),
+            div('box',
+              div('row device', div('mark', glyph('desktopWeb', 21)), div('fill', h('b', null, '从这台电脑开始'),
+                sub('用手机扫码，在这台电脑上确认。电脑和首台手机默认可管理设备，云同步默认关闭。'))),
+              div('row device', div('mark', glyph('phone', 21)), div('fill', h('b', null, '已有其他管理电脑'),
+                sub('先用管理手机连接原电脑，点「设备 → 添加电脑」，再扫描这台电脑的配对码。')))),
+            btn('显示配对码', connect, 'primary', 'qr')),
+          h('details', null, h('summary', null, '从加密备份恢复设备树'),
+            div('stack', sub('适用于重装已停用的原管理电脑。保留个人身份和办理凭证，手机需重新扫码。还有管理电脑时请直接加入。'),
+              treeInput('archive', '加密备份 dtb1.…'),
+              input('kitKey', '恢复密钥', { type: 'password', autoComplete: 'off', placeholder: 'dtk1.…' }),
+              verify('restoreKit', '恢复设备树', '请确认旧电脑已停用。恢复后默认关闭云同步，不恢复旧的手机权限。', () =>
+                treeRequest('restoreKit', { archive: form.archive.trim(), key: form.kitKey.trim() }, '设备树已恢复，请重新授权手机。'),
+                !form.archive?.trim() || !form.kitKey?.trim()))),
           h('details', null, h('summary', null, '手动创建或恢复服务'),
           div('stack',
           privateValue(), nameField,
@@ -887,14 +937,22 @@ window.__ModuleLoader__.load({
               treeInput('response', '在这里粘贴加入回执'),
               btn('完成加入', () => treeRequest('accept', { response: form.response.trim() }, '本机已加入。'), 'primary', null, !form.response?.trim()))))
         return div('stack', div('note stack',
-          div('line', div('fill', h('b', null, tree.cloud ? '我的设备 · 云同步已开启' : '我的设备 · 仅本地同步'), sub(tree.hosts.length + ' 台电脑 · ' + tree.devices.length + ' 台控制设备')),
+          div('line', div('fill', h('b', null, (tree.cloud ? '我的设备 · 云同步已开启' : '我的设备 · 仅本地同步') + ' · ' + tree.account.slice(-8)), sub(tree.hosts.length + ' 台电脑 · ' + tree.devices.length + ' 台控制设备')),
             btn('同步设备', () => treeRequest('sync'), 'quiet', 'refresh')),
+          tree.roster?.soleComputer && sub('当前只有这一台管理电脑。请在「备份与迁移」保留加密备份，换手机后可在此重新授权。'),
+          tree.devices.length > 0 && !tree.devices.some(d => d.role === 'manager') &&
+            sub('暂无管理手机。请在下方核对设备并授予管理权限，或用新手机扫码后选择管理设备。'),
           sub('管理设备可添加电脑、批准新设备和分配服务。普通设备可访问自己的电脑。'),
           div('line', btn('连接手机', connect, 'primary', 'qr'), btn('添加电脑', () => change({ adding: !state.adding, secret: null, confirm: null, form: {} }))),
           state.adding && div('stack', treeInput('request', '粘贴新电脑生成的请求'),
             verify('approve', '同意加入', '新电脑将有权管理整个账户。请确认它属于你。',
               () => treeRequest('approve', { request: form.request.trim() }), !form.request?.trim()))),
           privateValue(),
+          tree.roster?.soleComputer && h('details', { open: state.secret?.type === 'prepareMove' || undefined }, h('summary', null, '备份与迁移'),
+            div('stack', sub('重装前请备份。若另一台电脑也单独创建了设备树，在这台电脑备份后可迁入另一台。请先同步并处理未完成的订单。'),
+              verify('kit', '生成加密备份', '两份内容合在一起可以恢复本机个人身份和办理凭证。请仅在可信电脑上操作。', () => treeRequest('exportKit')),
+              treeInput('receipt', '迁移回执 dta1.…'),
+              btn('核对迁入账户', () => treeRequest('reviewMove', { response: form.receipt.trim() }), '', null, !form.receipt?.trim()))),
           h('details', null, h('summary', null, '本机与同步设置'), div('stack', nameField,
             btn('重命名本机', () => treeRequest('rename', { name }, '已更新电脑名称。'), '', null, !name),
             verify('cloud', tree.cloud ? '关闭本机云同步' : '启用本机云同步',

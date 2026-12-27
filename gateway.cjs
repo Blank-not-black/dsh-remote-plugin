@@ -2015,6 +2015,11 @@ function assertTree(t){
   }
   check(Buffer.byteLength(JSON.stringify(t))<138000,'TREE_FULL')
 }
+// A relay enrollment belongs to one host, even after its pairing ID was reset.
+// Leave existing stores readable. Reject a conflicting addition before committing it.
+function checkHostIdentity(hosts,row){
+  check(!hosts.some(h=>h.id!==row.id&&h.fingerprint===row.fingerprint),'ALREADY_LINKED')
+}
 function mergeTree(before,after){
   assertTree(after)
   check(after.account===before.account,'ACCOUNT_MISMATCH')
@@ -2028,6 +2033,10 @@ function mergeTree(before,after){
         r.seq===old.seq&&JSON.stringify(r)>JSON.stringify(old))))rows.set(r.id,r)
     }
     result[name]=[...rows.values()].sort((a,b)=>a.id.localeCompare(b.id))
+    if(name==='hosts')for(const row of result.hosts){
+      if(!before.hosts.some(h=>h.id===row.id&&h.fingerprint===row.fingerprint))
+        checkHostIdentity(result.hosts,row)
+    }
   }
   assertTree(result)
   return result
@@ -2077,6 +2086,7 @@ class AccountTree {
     const row={id,name:label(name)||prior?.name||label(source.name)||'主机 '+id.slice(-6),
       fingerprint:source.fingerprint,urls:normalizedRoutes(source.urls),grant:source.grant||'',
       plan:source.plan||'',expiry:source.expiry||0,cloud:this.data?.cloud!==false,encrypted:!!source.encrypted,auto:prior?.auto!==false,seq:prior?.seq||1}
+    if(prior?.recovery)row.recovery=prior.recovery
     if(prior&&JSON.stringify(row)!==JSON.stringify(prior))row.seq++
     return row
   }
@@ -2084,44 +2094,107 @@ class AccountTree {
     if(!this.data)return
     const row=this.record(name),old=this.tree.hosts.find(h=>h.id===row.id)
     if(old?.removed||JSON.stringify(row)===JSON.stringify(old))return
+    checkHostIdentity(this.tree.hosts,row)
     this.edit(d=>{d.tree.hosts=d.tree.hosts.filter(h=>h.id!==row.id).concat(row).sort((a,b)=>a.id.localeCompare(b.id))})
   }
   create(name,wallet,cloud=true){
     check(!this.data&&!this.damaged,'ALREADY_LINKED')
     const seed=random(32)
     if(wallet)check(typeof wallet==='string'&&/^dsw_[\w-]{43}$/.test(wallet),'INVALID_WALLET')
-    this.save({seed,wallet:wallet||'dsw_'+random(32),cloud:cloud===true||!!wallet,
-      tree:{version:1,account:digest(seed).slice(0,32),hosts:[this.record(name)],devices:[]}})
+    const enabled=cloud===true||!!wallet
+    this.save({seed,wallet:wallet||'dsw_'+random(32),cloud:enabled,
+      tree:{version:1,account:digest(seed).slice(0,32),hosts:[{...this.record(name),cloud:enabled}],devices:[]}})
   }
-  // The new host creates a short-lived request. The existing owner explicitly
-  // authorizes it locally. The answer can only be unwrapped on the requesting host.
-  prepare(name){
+  // A recovery kit is deliberately separate from the billing receipt. Only
+  // the last standalone PC needs one; other PCs can rejoin an existing owner.
+  standalone(){
+    check(this.data&&this.roster().soleComputer&&!this.damaged,'USE_PRIMARY')
+    check(!this.data.purchase,'PURCHASE_PENDING')
+    check(!this.billing.lock,'BUSY')
+  }
+  exportKit(){
+    this.standalone()
+    const {seed,wallet,tree}=this.data
+    const key=random(32)
+    const archive='dtb1.'+seal(un64(key),{seed,wallet,tree,host:this.identity()},'owner-kit-v1')
+    check(archive.length<262144,'TREE_FULL')
+    this.exported=digest(JSON.stringify(this.data))
+    return {archive,key:'dtk1.'+key}
+  }
+  restoreKit({archive,key}){
     check(!this.data&&!this.damaged,'ALREADY_LINKED')
+    check(typeof key==='string'&&/^dtk1\.[\w-]{43}$/.test(key)&&
+      typeof archive==='string'&&archive.startsWith('dtb1.'),'INVALID_TREE')
+    let kit
+    try{kit=open(un64(key.slice(5)),archive.slice(5),'owner-kit-v1')}catch{throw fault('INVALID_KIT',409)}
+    const {seed,wallet,host,tree}=kit
+    assertTree(tree)
+    check(/^[\w-]{43}$/.test(seed)&&/^dsw_[\w-]{43}$/.test(wallet)&&tree.account===digest(seed).slice(0,32))
+    const current=tree.hosts.filter(h=>!h.removed)
+    check(current.length===1&&current[0].id===host)
+    const row={...this.record(current[0].name),cloud:false,recovery:random(16),seq:current[0].seq+1}
+    // Never restore access from a potentially stale backup. Keep revocations,
+    // retire the old host and require fresh, local approval after a reinstall.
+    tree.hosts=tree.hosts.filter(h=>h.id!==row.id&&h.fingerprint!==row.fingerprint)
+      .map(h=>h.removed?h:{...h,removed:true,seq:h.seq+1}).concat(row)
+    tree.devices=tree.devices.filter(d=>d.removed)
+    this.save({seed,wallet,cloud:false,tree,recovery:row.recovery})
+    this.resetSessions()
+  }
+  resetSessions(){
+    this.sessions.clear()
+    this.code=this.pending=this.pairing=this.exported=null
+    this.billing.value=null;this.billing.error='';this.billing.next=0
+    this.onRevoke(true)
+  }
+  // Only the requesting host can open the short-lived reply.
+  prepare(name,moving=false){
+    if(moving){
+      this.standalone()
+      check(this.exported===digest(JSON.stringify(this.data)),'BACKUP_REQUIRED')
+    }else check(!this.data&&!this.damaged,'ALREADY_LINKED')
     const pair=freshPair(),nonce=random(24),until=this.now()+600000,host=this.record(name)
-    this.pending={pair,nonce,until,host}
-    return 'dtr1.'+Buffer.from(JSON.stringify({nonce,until,host,pub:pair.getPublicKey('base64url')})).toString('base64url')
+    if(moving)host.seq=1
+    this.pending={pair,nonce,until,host,source:moving?this.exported:null}
+    return 'dtr1.'+Buffer.from(JSON.stringify({nonce,until,host,...(moving?{moving:true}:{}),pub:pair.getPublicKey('base64url')})).toString('base64url')
   }
   approve(text,defer=false){
     check(this.data&&typeof text==='string'&&/^dtr1\.[\w-]{60,8192}$/.test(text))
-    const {nonce,until,host,pub}=JSON.parse(un64(text.slice(5)))
+    const {nonce,until,host,pub,moving}=JSON.parse(un64(text.slice(5)))
     check(typeof nonce==='string'&&/^[\w-]{32}$/.test(nonce)&&Number.isSafeInteger(until)&&until>this.now()&&until<=this.now()+660000,'EXPIRED')
     check(host?.id!==this.identity()&&host.seq===1&&!host.removed&&!this.tree.hosts.some(h=>h.id===host.id),'ALREADY_LINKED')
     const pair=freshPair(),key=sessionKey(pair,pub,nonce,'tree-invite-v1')
     const {seed,wallet,cloud,tree}=this.data
     const next=mergeTree(tree,{...tree,hosts:[host],devices:[]})
     const response=seal(key,{seed,wallet,cloud,tree:next},nonce)
-    if(!defer)this.edit(d=>{d.tree=next})
+    if(!defer&&moving!==true)this.edit(d=>{d.tree=next})
     return 'dta1.'+pair.getPublicKey('base64url')+'.'+response
   }
-  accept(text,managerId){
+  accept(text,managerId,moving=false,preview=false){
     const p=this.pending
-    check(!this.data&&p&&p.until>this.now(),'EXPIRED')
+    check(p&&p.until>this.now()&&!!p.source===moving,'EXPIRED')
+    if(moving){
+      this.standalone()
+      check(p.source===digest(JSON.stringify(this.data)),'BACKUP_REQUIRED')
+    }else check(!this.data,'EXPIRED')
     check(typeof text==='string'&&/^dta1\.[\w-]+\.[\w-]+$/.test(text))
     const [,pub,raw]=text.split('.')
     const value=open(sessionKey(p.pair,pub,p.nonce,'tree-invite-v1'),raw,p.nonce)
     check(value.tree.account===digest(value.seed).slice(0,32)&&value.tree.hosts.some(h=>JSON.stringify(h)===JSON.stringify(p.host)))
     if(managerId)check(value.tree.devices.some(d=>d.id===managerId&&!d.removed&&d.role==='manager'),'OWNER_REQUIRED')
+    if(moving){
+      assertTree(value.tree)
+      check(this.tree.account!==value.tree.account,'ALREADY_LINKED')
+      check(value.tree.hosts.some(h=>!h.removed&&h.id!==this.identity()))
+      if(preview){
+        p.reviewed=digest(text)
+        return {target:value.tree.account,hosts:value.tree.hosts.filter(h=>!h.removed&&h.id!==this.identity()).map(h=>h.name)}
+      }
+      check(p.reviewed===digest(text),'REVIEW_REQUIRED')
+      value.cloud=false
+    }
     this.save(value);this.pending=null
+    if(moving)this.resetSessions()
   }
   packet(){
     return seal(mac(this.data.seed,'snapshot'),this.tree,'tree-v1')
@@ -2129,12 +2202,19 @@ class AccountTree {
   merge(raw){
     check(this.data)
     const other=open(mac(this.data.seed,'snapshot'),raw,'tree-v1')
+    // A pre-reinstall cloud snapshot must not reinstate old credentials.
+    const stale=this.data.recovery&&!other.hosts?.some(h=>h.id===this.identity()&&h.recovery===this.data.recovery)
+    if(stale){
+      assertTree(other)
+      other.hosts=[]
+      other.devices=other.devices.filter(d=>d.removed)
+    }
     const next=mergeTree(this.tree,other)
     if(JSON.stringify(next)!==JSON.stringify(this.tree)){
       this.edit(d=>{d.tree=next})
       this.onRevoke()
     }
-    return JSON.stringify(next)===JSON.stringify(other)
+    return !stale&&JSON.stringify(next)===JSON.stringify(other)
   }
   token(hostId,deviceId){
     return 'dt1_'+deviceId+'.'+mac(this.data.seed,'access',hostId,deviceId).toString('base64url')
@@ -2169,32 +2249,49 @@ class AccountTree {
     check(p&&p.until>this.now()&&p.id===id,'EXPIRED')
     return p
   }
+  // Count the entire local roster, including offline entries. Never infer
+  // ownership from a route, a display name or a limited controller's view.
+  roster(candidate){
+    const hosts=new Set([this.identity(),...(this.tree?.hosts||[]).filter(h=>!h.removed).map(h=>h.id)])
+    const rows=this.tree?.devices||[]
+    const devices=new Set(rows.filter(d=>!d.removed).map(d=>d.id))
+    if(candidate)devices.add(candidate)
+    return {computers:hosts.size,controllers:devices.size,
+      soleComputer:hosts.size===1,soleController:devices.size===1,
+      firstController:devices.size===1&&!rows.some(d=>d.removed)}
+  }
   pairStatus(id){
     const p=this.getPair(id)
     const known=this.active(p.device)
-    // Tombstones count too. Replacing a lost phone must not grant administration.
+    const roster=this.roster(p.device)
+    // A sole legacy controller with no recorded role needs a new approval.
+    // Explicit restrictions and revoked identities never become defaults.
+    const upgrade=!!known&&!known.role&&roster.firstController
     return {host:this.identity(),id,status:p.status,device:p.device,name:p.name,
-      join:!!p.join,role:known?.role|| (known||this.tree?.devices.length?'personal':'manager'),known:!!known}
+      join:!!p.join,role:known?.role||(roster.firstController?'manager':'personal'),
+      known:!!known,upgrade,roster}
   }
   decidePair({id,device,role}){
     const p=this.getPair(id)
     check(p.status==='waiting'&&p.device===device,'EXPIRED')
     if(role==='deny'){p.status='denied';return this.pairStatus(id)}
+    const proposal=this.pairStatus(id)
+    if(role===undefined)role=proposal.role
     check(roles.includes(role),'INVALID_ROLE')
-    if(p.join&&!this.data){
+    if(p.join){
+      // Someone may have configured this PC while the QR was awaiting approval.
+      check(!this.data,'ACCOUNT_MISMATCH')
       check(role==='manager','INVALID_ROLE')
       p.request=this.prepare()
       p.status='joining'
       return this.pairStatus(id)
     }
-    if(!this.data){
-      check(!p.join,'EXPIRED')
-      this.create('',null,false)
-    }
+    if(!this.data)this.create('',null,false)
     const existing=this.tree.devices.find(d=>d.id===device)
     check(!existing||this.active(device),'DEVICE_REVOKED')
     if(!existing)this.edit(d=>d.tree.devices.push({id:device,name:p.name,pub:p.pub,seq:1,role,
       ...(role==='limited'?{scope:this.identity()}:{})}))
+    else if(proposal.upgrade)this.changeRole(device,role)
     this.publish()
     p.status='approved'
     return this.pairStatus(id)
@@ -2208,6 +2305,8 @@ class AccountTree {
     check(request.action==='pair'&&equal(p.ticket,request.ticket),'OWNER_REQUIRED')
     if(p.status==='ready'){
       check(!this.tree?.devices.some(d=>d.id===id&&!this.active(id)),'DEVICE_REVOKED')
+      if(request.join&&request.account&&this.data)
+        check(request.account===this.tree.account,'ACCOUNT_MISMATCH')
       p.join=!this.data&&request.join===true
       p.device=id;p.pub=input.pub;p.name=label(request.name)||'手机';p.status='waiting'
     }
@@ -2217,7 +2316,8 @@ class AccountTree {
       this.accept(request.response,id)
       p.status='approved'
     }
-    const value=this.pairStatus(p.id)
+    // A pending scanner must not receive the local inventory.
+    const {roster,...value}=this.pairStatus(p.id)
     if(p.status==='joining')value.request=p.request
     if(p.status==='approved'||p.status==='received'){
       check(this.active(id),'DEVICE_REVOKED')
@@ -2282,13 +2382,14 @@ class AccountTree {
   }
   view(device){
     if(this.damaged)throw fault('TREE_DAMAGED',503)
-    if(!this.data)return {configured:false,host:this.identity()}
+    if(!this.data)return {configured:false,host:this.identity(),roster:this.roster()}
     if(device)check(this.active(device),'OWNER_REQUIRED')
     const {account,hosts,devices}=this.tree
     const limited=this.active(device)?.role==='limited'
     const p=this.pairing
     const pending=this.manager(device)&&p?.until>this.now()&&p.status==='waiting'?this.pairStatus(p.id):undefined
     return {configured:true,account,host:this.identity(),device,cloud:this.data.cloud,pending,
+      ...(!device||this.manager(device)?{roster:this.roster()}:{}),
       canManageServices:!device||!this.active(device).role||this.manager(device),
       hosts:hosts.filter(h=>!h.removed&&(!limited||h.id===this.identity())).map(h=>({...h,...(device&&h.id!==this.identity()?{token:this.token(h.id,device)}:{})})),
       devices:devices.filter(d=>!d.removed&&(!limited||d.id===device)).map(({name,id,role,scope})=>({name,id,role:role||'personal',scope})),
@@ -2317,6 +2418,11 @@ class AccountTree {
       if(action==='beginPair')return this.beginPair()
       if(action==='pairStatus')return this.pairStatus(input.id)
       if(action==='create')this.create(input.name,input.wallet,input.cloud)
+      if(action==='exportKit')return this.exportKit()
+      if(action==='restoreKit')this.restoreKit(input)
+      if(action==='prepareMove')return {request:this.prepare('',true)}
+      if(action==='reviewMove')return this.accept(input.response,null,true,true)
+      if(action==='finishMove')this.accept(input.response,null,true)
       if(action==='prepare')return {request:this.prepare(input.name)}
       if(action==='approve'){
         const response=this.approve(input.request)
@@ -11363,9 +11469,9 @@ const accountTree=new embeddedRelayHost.AccountTree({
       grant:c?.grantId,plan:c?.displayPlan|| (c?.quotaPeriod==='month'?'sponsor-basic':''),
       encrypted:relayHost.e2eeEnabled,expiry:c?.expiresAt}
   },
-  onRevoke(){
-    for(const [socket,id] of treeStreams)if(!accountTree.active(id))socket.destroy()
-    for(const [key,t] of wsTickets)if(t.auth?.type==='tree'&&!accountTree.active(t.auth.id))wsTickets.delete(key)
+  onRevoke(all=false){
+    for(const [socket,id] of treeStreams)if(all||!accountTree.active(id))socket.destroy()
+    for(const [key,t] of wsTickets)if(t.auth?.type==='tree'&&(all||!accountTree.active(t.auth.id)))wsTickets.delete(key)
   }
 })
 const treeRate=new Map()
